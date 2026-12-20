@@ -1,0 +1,3 @@
+-keep class us.z1x.parale.bridge.NativeBridge { native <methods>; }
+-keep interface us.z1x.parale.bridge.ZipProgressCallback { *; }
+-keepclassmembers class * implements us.z1x.parale.bridge.ZipProgressCallback { void onProgress(int, int, long, long); }
