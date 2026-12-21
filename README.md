@@ -1,4 +1,4 @@
-# parale
+# <img src="https://raw.githubusercontent.com/Z1xus/parale/assets/icon.png" width="32" height="32" align="absmiddle" alt=""> parale
 
 Make raw, data-rich captures for agentic 3D modeling.
 
