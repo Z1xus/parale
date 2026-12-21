@@ -108,8 +108,8 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
@@ -129,10 +129,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
+import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import us.z1x.parale.R
-import java.util.Locale
 
 data class ParaleColors(
     val accent: Color,
@@ -342,11 +342,14 @@ fun Modifier.pressFx(primary: Boolean): Modifier {
             at = start
             down = System.nanoTime()
             now = down
-            do {
-                val event = awaitPointerEvent()
-                event.changes.firstOrNull()?.let { at = it.position }
-            } while (event.changes.any { it.pressed })
-            up = System.nanoTime()
+            try {
+                do {
+                    val event = awaitPointerEvent()
+                    event.changes.firstOrNull()?.let { at = it.position }
+                } while (event.changes.any { it.pressed })
+            } finally {
+                up = System.nanoTime()
+            }
         }
     }.drawWithContent {
         drawContent()
@@ -947,26 +950,24 @@ fun ToastBanner(
 fun rememberThumbnail(
     path: String,
     maxPx: Int = 320,
-): ImageBitmap? =
-    produceState<ImageBitmap?>(null, path, maxPx) {
-        value =
-            withContext(Dispatchers.IO) {
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeFile(path, bounds)
-                var sample = 1
-                while (maxOf(bounds.outWidth, bounds.outHeight) / sample > maxPx) sample *= 2
-                BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })?.asImageBitmap()
-            }
-    }.value
+): ImageBitmap? = produceState<ImageBitmap?>(null, path, maxPx) {
+    value =
+        withContext(Dispatchers.IO) {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(path, bounds)
+            var sample = 1
+            while (maxOf(bounds.outWidth, bounds.outHeight) / sample > maxPx) sample *= 2
+            BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })?.asImageBitmap()
+        }
+}.value
 
-fun formatBytes(bytes: Long): String =
-    when {
-        bytes < 1_000L -> "$bytes B"
-        bytes < 1_000_000L -> "${bytes / 1_000} KB"
-        bytes < 1_000_000_000L -> "${bytes / 1_000_000} MB"
-        bytes < 10_000_000_000L -> "${bytes / 1_000_000_000}.${bytes / 100_000_000 % 10} GB"
-        else -> "${bytes / 1_000_000_000} GB"
-    }
+fun formatBytes(bytes: Long): String = when {
+    bytes < 1_000L -> "$bytes B"
+    bytes < 1_000_000L -> "${bytes / 1_000} KB"
+    bytes < 1_000_000_000L -> "${bytes / 1_000_000} MB"
+    bytes < 10_000_000_000L -> "${bytes / 1_000_000_000}.${bytes / 100_000_000 % 10} GB"
+    else -> "${bytes / 1_000_000_000} GB"
+}
 
 fun formatClock(ms: Long): String {
     val seconds = ms / 1000

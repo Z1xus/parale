@@ -49,5 +49,5 @@ object NativeBridge {
 
     external fun compressFileGzip(srcPath: String, dstPath: String): Long
 
-    external fun buildContactSheetRgba(tilePixels: ByteBuffer, tileW: Int, tileH: Int, cols: Int, rows: Int, count: Int, outRgba: ByteBuffer): Boolean
+    external fun buildContactSheetRgba(pixels: ByteBuffer, tileW: Int, tileH: Int, cols: Int, rows: Int, ids: Array<String>): Boolean
 }

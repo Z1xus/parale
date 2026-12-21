@@ -151,6 +151,7 @@ class MainActivity : ComponentActivity() {
                                 HomeScreen(
                                     sessions,
                                     export,
+                                    recovery,
                                     onOpenSettings = { page = Screen.Settings },
                                     onPreWarmCapture = { if (granted()) preWarm() },
                                     onOpenCapture = ::requestCapture,
@@ -174,6 +175,7 @@ class MainActivity : ComponentActivity() {
                             Screen.Capture ->
                                 CaptureScreen(
                                     hud,
+                                    pendingWriteCount.collectAsState().value,
                                     previewSize.collectAsState().value,
                                     state,
                                     progress,

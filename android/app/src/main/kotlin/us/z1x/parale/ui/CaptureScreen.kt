@@ -96,6 +96,7 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import us.z1x.parale.R
 import us.z1x.parale.core.ActiveMode
@@ -116,15 +117,14 @@ import us.z1x.parale.ui.theme.LocalBackdropLayer
 import us.z1x.parale.ui.theme.LocalParaleColors
 import us.z1x.parale.ui.theme.ParaleMono
 import us.z1x.parale.ui.theme.ParaleSans
-import us.z1x.parale.ui.theme.Press
 import us.z1x.parale.ui.theme.PillStyle
+import us.z1x.parale.ui.theme.Press
 import us.z1x.parale.ui.theme.StatusChip
 import us.z1x.parale.ui.theme.formatBytes
 import us.z1x.parale.ui.theme.formatClock
 import us.z1x.parale.ui.theme.lens
 import us.z1x.parale.ui.theme.pressFx
 import us.z1x.parale.ui.theme.rememberThumbnail
-import kotlin.math.roundToInt
 
 private val Scrim = Color.Black.copy(alpha = 0.32f)
 
@@ -214,6 +214,7 @@ private fun Metric(
 @Composable
 fun CaptureScreen(
     hud: CaptureHudState,
+    pendingWriteCount: Int,
     previewSize: AndroidSize,
     settings: SettingsState,
     finish: FinishProgress,
@@ -222,7 +223,7 @@ fun CaptureScreen(
     onSurfaceDestroyed: (SurfaceTexture) -> Unit,
     onGlSurfaceCreated: (GLSurfaceView) -> Unit,
     onShutter: () -> Unit,
-    onVideoStart: () -> Unit,
+    onVideoStart: () -> Boolean,
     onVideoLock: () -> Unit,
     onVideoStop: () -> Unit,
     onVideoCancel: () -> Unit,
@@ -244,7 +245,7 @@ fun CaptureScreen(
     val total = hud.photoCount + hud.videoCount + hud.depthCount
     var confirm by remember { mutableStateOf(false) }
     val discard: () -> Unit = {
-        if (total == 0) {
+        if (total == 0 && pendingWriteCount == 0 && !hud.isRecordingVideo && !hud.arCoreActive) {
             onDiscard()
         } else {
             confirm = true
@@ -358,7 +359,7 @@ fun CaptureScreen(
     if (confirm) {
         GlassConfirmDialog(
             "Discard capture?",
-            "${count(total, "item")} will be lost.",
+            if (pendingWriteCount > 0 || !idle || hud.arCoreActive) "The current capture will be lost." else "${count(total, "item")} will be lost.",
             "Discard",
             "Keep",
             onConfirm = {
@@ -632,7 +633,7 @@ private fun Shutter(
     locked: Boolean,
     spin: State<Float>,
     onShutter: () -> Unit,
-    onVideoStart: () -> Unit,
+    onVideoStart: () -> Boolean,
     onVideoLock: () -> Unit,
     onVideoStop: () -> Unit,
     onVideoCancel: () -> Unit,
@@ -642,6 +643,14 @@ private fun Shutter(
     var down by remember { mutableStateOf(false) }
     var holding by remember { mutableStateOf(false) }
     var target by remember { mutableIntStateOf(0) }
+    fun resetGesture() {
+        down = false
+        holding = false
+        target = 0
+    }
+    LaunchedEffect(holding, recording) {
+        if (holding && !recording) resetGesture()
+    }
     val lockShown by animateFloatAsState(if (holding) 1f else 0f, Press)
     val cancelShown by animateFloatAsState(if (holding || locked) 1f else 0f, Press)
     val lockScale by animateFloatAsState(if (target == 1) 1.25f else 1f, Press)
@@ -691,49 +700,52 @@ private fun Shutter(
                 .pointerInput(locked) {
                     val reach = 56.dp.toPx()
                     awaitEachGesture {
-                        val start = awaitFirstDown().position
+                        val start = awaitFirstDown()
                         down = true
-                        if (locked) {
-                            if (waitForUpOrCancellation() != null) {
-                                haptic.performHapticFeedback(HapticFeedbackType.Confirm)
-                                onVideoStop()
+                        try {
+                            if (locked) {
+                                if (waitForUpOrCancellation() != null) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.Confirm)
+                                    onVideoStop()
+                                }
+                                return@awaitEachGesture
                             }
-                            down = false
-                            return@awaitEachGesture
-                        }
-                        var released = false
-                        val up = withTimeoutOrNull(220) { waitForUpOrCancellation().also { released = true } }
-                        if (released) {
-                            if (up != null) {
-                                haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
-                                onShutter()
+                            var released = false
+                            val up = withTimeoutOrNull(220) { waitForUpOrCancellation().also { released = true } }
+                            if (released) {
+                                if (up != null) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
+                                    onShutter()
+                                }
+                                return@awaitEachGesture
                             }
-                            down = false
-                            return@awaitEachGesture
-                        }
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        onVideoStart()
-                        holding = true
-                        do {
-                            val event = awaitPointerEvent()
-                            val dx = event.changes.first().position.x - start.x
-                            val next =
-                                when {
+                            if (!onVideoStart()) return@awaitEachGesture
+                            holding = true
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            while (holding) {
+                                val change = awaitPointerEvent().changes.firstOrNull { it.id == start.id } ?: break
+                                if (!holding || change.isConsumed) break
+                                val dx = change.position.x - start.position.x
+                                val next = when {
                                     dx < -reach -> -1
                                     dx > reach -> 1
                                     else -> 0
                                 }
-                            if (next != 0 && next != target) haptic.performHapticFeedback(HapticFeedbackType.SegmentTick)
-                            target = next
-                        } while (event.changes.any { it.pressed })
-                        holding = false
-                        when (target) {
-                            1 -> onVideoLock()
-                            -1 -> onVideoCancel()
-                            else -> onVideoStop()
+                                if (next != 0 && next != target) haptic.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                                target = next
+                                if (!change.pressed) {
+                                    holding = false
+                                    when (target) {
+                                        1 -> onVideoLock()
+                                        -1 -> onVideoCancel()
+                                        else -> onVideoStop()
+                                    }
+                                }
+                            }
+                        } finally {
+                            if (holding) onVideoStop()
+                            resetGesture()
                         }
-                        target = 0
-                        down = false
                     }
                 },
             Alignment.Center,
@@ -828,7 +840,9 @@ private fun ExportSheet(
             }
             when {
                 export is ExportProgress.Writing -> Bar(export.fraction)
+
                 export is ExportProgress.Saved -> StatusChip(export.label, tone = ChipTone.Ok)
+
                 else -> {
                     if (export is ExportProgress.Failed) StatusChip(export.message, tone = ChipTone.Deny)
                     GlassPillButton(
@@ -867,24 +881,22 @@ private fun TextureView.crop(
     setTransform(Matrix().apply { setScale(sx, sy, width / 2f, height / 2f) })
 }
 
-private fun FinishStage.label() =
-    when (this) {
-        FinishStage.STOPPING_VIDEO -> "Stopping video"
-        FinishStage.COMPRESSING_RAW -> "Compressing RAW"
-        FinishStage.WRITING_INDEX -> "Writing index"
-        FinishStage.PACKING_ARCHIVE -> "Packing archive"
-        else -> ""
-    }
+private fun FinishStage.label() = when (this) {
+    FinishStage.STOPPING_VIDEO -> "Stopping video"
+    FinishStage.COMPRESSING_RAW -> "Compressing RAW"
+    FinishStage.WRITING_INDEX -> "Writing index"
+    FinishStage.PACKING_ARCHIVE -> "Packing archive"
+    else -> ""
+}
 
 private fun count(
     n: Int,
     word: String,
 ) = if (n == 1) "1 $word" else "$n ${word}s"
 
-private fun stats(s: SessionSummary) =
-    listOfNotNull(
-        s.photoCount.takeIf { it > 0 }?.let { count(it, "photo") },
-        s.videoCount.takeIf { it > 0 }?.let { count(it, "video") },
-        s.depthCount.takeIf { it > 0 }?.let { "$it depth" },
-        formatBytes(s.sizeBytes),
-    )
+private fun stats(s: SessionSummary) = listOfNotNull(
+    s.photoCount.takeIf { it > 0 }?.let { count(it, "photo") },
+    s.videoCount.takeIf { it > 0 }?.let { count(it, "video") },
+    s.depthCount.takeIf { it > 0 }?.let { "$it depth" },
+    formatBytes(s.sizeBytes),
+)

@@ -98,7 +98,7 @@ object Updater {
         val file = File(context.cacheDir, "update.apk")
         val prefs = prefs(context)
         val now = System.currentTimeMillis()
-        if (!newer(context, file)) {
+        if (asked || !newer(context, file)) {
             file.delete()
             if (now - prefs.getLong("checked", 0) < HOUR) return UpdateState.UpToDate
             prefs.edit { putLong("checked", now) }

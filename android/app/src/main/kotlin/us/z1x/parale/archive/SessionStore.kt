@@ -3,7 +3,6 @@ package us.z1x.parale.archive
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.ImageDecoder
 import android.graphics.Paint
 import android.graphics.Rect
@@ -42,16 +41,43 @@ import us.z1x.parale.core.FRAME_BYTES
 import us.z1x.parale.core.FinishProgress
 import us.z1x.parale.core.FinishStage
 import us.z1x.parale.core.FrozenList
+import us.z1x.parale.core.PreviewSize
 import us.z1x.parale.core.SegmentRecord
 import us.z1x.parale.core.SessionFiles
 import us.z1x.parale.core.SessionSummary
 import us.z1x.parale.core.SettingsState
 import us.z1x.parale.core.ShotRecord
 import us.z1x.parale.core.VideoRecord
+import us.z1x.parale.core.writeVideoPreview
 
-private const val TILE_W = 256
-private const val TILE_H = 192
 private const val THUMB_PX = 320
+
+private val ARCHIVE_AGENTS_GUIDE =
+    """
+    # parale capture archive
+
+    Uncompressed STORE zip for direct random access. Every timestamp across photos, video frames, IMU, environmental sensors, and depth shares one hardware `CLOCK_BOOTTIME` nanosecond timeline (`start_ns`..`end_ns` in `manifest.json`).
+
+    ## Read order
+
+    1. Read `manifest.json` for cameras, intrinsics, extrinsics, segments, shots, videos, depth, and binary schemas.
+    2. Open `contact_sheet.webp` first to survey the whole scan in one image. Tile labels match `overview_tiles` and `shots[].id` or `videos[].id` 1:1.
+    3. Inspect `previews/*.webp` for fast vision passes. Decode `raw/*.dng` (linear Bayer sensor data, lossless JPEG compressed) and `meta/*.json` (color matrices, black/white levels) when metric photogrammetry or SfM precision is needed.
+
+    ## Coordinate frames and units
+
+    - `imu.bin.gz`: little-endian `<q6f` (32 B): `t_ns`, `ax,ay,az` (m/s^2, includes ~9.81 m/s^2 gravity), `gx,gy,gz` (rad/s) in Android sensor axes (+X right, +Y up, +Z out of screen).
+    - `env.bin.gz`: little-endian `<qB3x3f` (24 B): `t_ns`, `kind` (1 = magnetometer uT, 2 = barometer hPa), `x,y,z`.
+    - `video/*.frames.bin.gz`: little-endian `<3qfi` (32 B): `t_ns`, `exposure_ns`, `rolling_shutter_ns`, `focus_diopters`, `iso`, aligned 1:1 with the MP4 frames.
+    - `cameras[]`: EIS and OIS are disabled during capture for rigid extrinsics. If `distortion_calibrated` is `false`, `distortion_5` is zeroed and lens distortion must be solved in SfM.
+    - `depth/*.depth16.gz`: raw little-endian `uint16` millimeters (row-major `height x width`, 0 = invalid), paired with `uint8` confidence `0..255` (`*.conf8.gz`). `pose` is ARCore right-handed Y-up camera-to-world `[tx,ty,tz,qx,qy,qz,qw]`.
+
+    ## Metric scale
+
+    Check `contact_sheet.webp` for a ruler, tape measure, or known-size reference object to lock absolute scale in meters. Use `depth/` (when present) or `focus_distance_m` only as a coarse prior.
+    """.trimIndent() + "\n"
+
+private data class Preview(val id: String, val file: File)
 
 class Snapshot(
     val files: SessionFiles,
@@ -63,6 +89,7 @@ class Snapshot(
     val depths: List<DepthRecord>,
     val segments: List<SegmentRecord>,
     val arCoreUsed: Boolean,
+    val captureSettings: JSONObject,
 )
 
 class SessionStore(context: Context, private val scope: CoroutineScope) {
@@ -108,14 +135,13 @@ class SessionStore(context: Context, private val scope: CoroutineScope) {
         imuSamples: Long,
         envSamples: Long,
         imuDropped: Long,
-        settings: SettingsState,
         progress: (FinishProgress) -> Unit,
     ) = withContext(Dispatchers.IO) {
         lock.withLock {
             check(active === snapshot.files)
             try {
                 writeSnapshot(snapshot)
-                pack(snapshot, endNs, imuSamples, envSamples, imuDropped, settings, progress)
+                pack(snapshot, endNs, imuSamples, envSamples, imuDropped, progress)
             } finally {
                 active = null
                 refresh()
@@ -129,17 +155,15 @@ class SessionStore(context: Context, private val scope: CoroutineScope) {
         imuSamples: Long,
         envSamples: Long,
         imuDropped: Long,
-        settings: SettingsState,
         progress: (FinishProgress) -> Unit,
     ): SessionSummary = with(snapshot) {
         val workDir = files.dir
         val sessionId = files.id
         val part = File(files.archive.path + ".part")
         try {
-            val previews = previewFiles(workDir, shots, videos)
-            val sheetSources = spread(previews, 64)
-            val thumbSources = spread(previews, 4)
-            val steps = 3 + videos.size + sheetSources.size + thumbSources.size
+            val size = PreviewSize.valueOf(captureSettings.getString("preview_size"))
+            val maxPreviews = shots.size + videos.size
+            var steps = 3 + videos.size + maxPreviews + minOf(4, maxPreviews)
             var step = 0
             val advance = { detail: String ->
                 step++
@@ -151,11 +175,17 @@ class SessionStore(context: Context, private val scope: CoroutineScope) {
             val env = gzip(files.env).also { advance("Compressing sensor data") }
             val packedVideos =
                 videos.sortedBy { it.startNs }.map { v ->
-                    val frames = gzip(resolve(workDir, v.framesMetaPath))?.let { rel(workDir, it.path) } ?: v.framesMetaPath
-                    advance("Compressing frame data")
-                    v.copy(framesMetaPath = frames)
+                    val src = resolve(workDir, v.framesMetaPath)
+                    val frames = if (src.extension == "gz") src else gzip(src)
+                    val preview = v.previewPath?.let { resolve(workDir, it) }?.takeIf { it.length() > 0 }
+                        ?: writeVideoPreview(resolve(workDir, v.videoPath), size.pixels, files.preview(v.id))
+                    advance("Preparing videos")
+                    v.copy(framesMetaPath = frames?.path ?: v.framesMetaPath, previewPath = preview?.path)
                 }
-            val overview = buildOverview(workDir, sheetSources) { advance("Building overview") }
+            val previews = previewFiles(workDir, shots, packedVideos)
+            val thumbSources = spread(previews, 4).map { it.file }
+            steps = step + previews.size + thumbSources.size + 1
+            val (overview, tiles) = buildOverview(workDir, previews) { advance("Building overview") }
             val thumbs = writeThumbs(files.thumbs, thumbSources) { advance("Saving thumbnails") }
             val manifest = File(workDir, "manifest.json")
             val manifestJson =
@@ -170,7 +200,7 @@ class SessionStore(context: Context, private val scope: CoroutineScope) {
                     .put("end_ns", endNs)
                     .put("clock_domain", "CLOCK_BOOTTIME_NS")
                     .put("device", deviceJson())
-                    .put("capture_settings", settingsJson(settings))
+                    .put("capture_settings", captureSettings)
                     .put(
                         "telemetry",
                         JSONObject()
@@ -192,6 +222,7 @@ class SessionStore(context: Context, private val scope: CoroutineScope) {
                     .put("camera_intrinsics_fields", JSONArray(listOf("fx", "fy", "cx", "cy", "s")))
                     .put("camera_distortion_fields", JSONArray(listOf("k1", "k2", "k3", "p1", "p2")))
                     .put("overview", overview?.name ?: JSONObject.NULL)
+                    .put("overview_tiles", JSONArray(tiles))
                     .put("cameras", specs.json(::cameraJson))
                     .put("segments", segments.sortedBy { it.index }.json(::segmentJson))
                     .put("shots", shots.sortedBy { it.timestampNs }.json { shotJson(it, workDir) })
@@ -211,14 +242,17 @@ class SessionStore(context: Context, private val scope: CoroutineScope) {
                         .put("frames", depths.sortedBy { it.timestampNs }.json { depthJson(it, workDir) }),
                 )
             }
+            val guide = File(workDir, "AGENTS.md")
+            writeAtomic(guide, ARCHIVE_AGENTS_GUIDE)
             writeAtomic(manifest, manifestJson.toString(2))
             advance("Writing index")
 
-            val first = listOfNotNull(manifest, overview, imu, env)
+            val first = listOfNotNull(guide, manifest, overview, imu, env)
             val rest =
                 workDir
                     .walk()
                     .filter { it.isFile && it !in first && it != files.state && !it.name.endsWith(".tmp") }
+                    .filterNot { it.extension == "gz" && it.length() < 20 && it.parentFile == workDir }
                     .sortedBy { it.path }
                     .toList()
             val names = first.map { it.name } + rest.map { it.relativeTo(workDir).invariantSeparatorsPath }
@@ -268,12 +302,12 @@ class SessionStore(context: Context, private val scope: CoroutineScope) {
         }
     }
 
-    suspend fun recover(summary: SessionSummary, settings: SettingsState) = withContext(Dispatchers.IO) {
+    suspend fun recover(summary: SessionSummary, settings: SettingsState, progress: (FinishProgress) -> Unit) = withContext(Dispatchers.IO) {
         lock.withLock {
             val files = SessionFiles(root, summary.id)
             if (files.archive.exists() || files.dir == active?.dir) return@withLock
-            val s = parseState(files)
-            pack(s, lastNs(s), samples(files.imu, NativeBridge.imuRecordBytes()), samples(files.env, NativeBridge.envRecordBytes()), 0, settings) {}
+            val s = parseState(files, settings)
+            pack(s, lastNs(s), samples(files.imu, NativeBridge.imuRecordBytes()), samples(files.env, NativeBridge.envRecordBytes()), 0, progress)
             refresh()
         }
     }
@@ -283,6 +317,7 @@ class SessionStore(context: Context, private val scope: CoroutineScope) {
         val gz = File(file.path + ".gz")
         if (!gz.isFile) return 0
         return RandomAccessFile(gz, "r").use {
+            if (it.length() < 20) return 0
             it.seek(it.length() - 4)
             (Integer.reverseBytes(it.readInt()).toLong() and 0xffffffffL) / bytes
         }
@@ -351,10 +386,18 @@ class SessionStore(context: Context, private val scope: CoroutineScope) {
             files
                 .filter { it.isDirectory && it.name.startsWith("work_") && it != active?.dir }
                 .mapNotNull { dir ->
-                    if (dir.name.removePrefix("work_") in doneIds) {
-                        null
-                    } else {
-                        runCatching { readIncomplete(SessionFiles(root, dir.name.removePrefix("work_"))) }.getOrNull()
+                    val session = SessionFiles(root, dir.name.removePrefix("work_"))
+                    when {
+                        session.id in doneIds -> null
+
+                        session.state.isFile -> runCatching { readIncomplete(session) }.getOrNull()
+
+                        else -> {
+                            if (dir.walkBottomUp().none { it.isFile && (it.length() > 0 || it.name !in setOf("imu.bin", "env.bin")) }) {
+                                dir.deleteRecursively()
+                            }
+                            null
+                        }
                     }
                 }
         return (done + partial).sortedByDescending { it.createdEpochMs }
@@ -372,7 +415,7 @@ class SessionStore(context: Context, private val scope: CoroutineScope) {
             depthCount = s.depths.size,
             sizeBytes = dir.walk().filter { it.isFile }.sumOf { it.length() },
             zipPath = null,
-            thumbnailPaths = FrozenList(spread(previewFiles(dir, s.shots, s.videos), 4).map { it.path }),
+            thumbnailPaths = FrozenList(spread(previewFiles(dir, s.shots, s.videos), 4).map { it.file.path }),
             exportedUri = null,
             arCoreUsed = s.arCoreUsed,
         )
@@ -418,13 +461,14 @@ class SessionStore(context: Context, private val scope: CoroutineScope) {
         .put("created_epoch_ms", s.createdMs)
         .put("start_ns", s.startNs)
         .put("ar_core_used", s.arCoreUsed)
+        .put("capture_settings", s.captureSettings)
         .put("cameras", s.specs.json(::cameraJson))
         .put("shots", s.shots.json { shotJson(it, s.files.dir) })
         .put("videos", s.videos.json { videoJson(it, s.files.dir) })
         .put("depth_frames", s.depths.json { depthJson(it, s.files.dir) })
         .put("segments", s.segments.json(::segmentJson))
 
-    private fun parseState(files: SessionFiles): Snapshot {
+    private fun parseState(files: SessionFiles, fallback: SettingsState = SettingsState()): Snapshot {
         val o = JSONObject(files.state.readText())
         check(o.getString("session_id") == files.id)
         return Snapshot(
@@ -437,6 +481,7 @@ class SessionStore(context: Context, private val scope: CoroutineScope) {
             depths = o.getJSONArray("depth_frames").objects(::parseDepth),
             segments = o.getJSONArray("segments").objects(::parseSegment),
             arCoreUsed = o.optBoolean("ar_core_used"),
+            captureSettings = o.optJSONObject("capture_settings") ?: settingsJson(fallback),
         )
     }
 
@@ -452,65 +497,76 @@ class SessionStore(context: Context, private val scope: CoroutineScope) {
         dir: File,
         shots: List<ShotRecord>,
         videos: List<VideoRecord>,
-    ) = (shots.map { it.timestampNs to it.previewPath } + videos.map { it.startNs to it.previewPath })
+    ) = (shots.map { Triple(it.timestampNs, it.id, it.previewPath) } + videos.map { Triple(it.startNs, it.id, it.previewPath) })
         .sortedBy { it.first }
-        .mapNotNull { (_, path) -> path?.let { resolve(dir, it) }?.takeIf { it.isFile } }
+        .mapNotNull { (_, id, path) -> path?.let { resolve(dir, it) }?.takeIf { it.isFile }?.let { Preview(id, it) } }
 
     private fun gzip(src: File): File? {
         val gz = File(src.path + ".gz")
-        if (!src.isFile) return gz.takeIf { it.isFile }
-        if (NativeBridge.compressFileGzip(src.path, gz.path) < 0) throw IOException("Could not compress ${src.name}")
-        if (!src.delete()) throw IOException("Could not finalize ${src.name}")
+        if (!src.isFile) return gz.takeIf { it.isFile && it.length() >= 20 }
+        val tmp = File(gz.path + ".tmp")
+        try {
+            if (NativeBridge.compressFileGzip(src.path, tmp.path) < 0) throw IOException("Could not compress ${src.name}")
+            Files.move(tmp.toPath(), gz.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            if (!src.delete()) throw IOException("Could not finalize ${src.name}")
+        } finally {
+            tmp.delete()
+        }
         return gz
     }
 
     private suspend fun buildOverview(
         workDir: File,
-        sources: List<File>,
+        sources: List<Preview>,
         onTile: () -> Unit,
-    ): File? {
-        if (sources.isEmpty()) return null
-        val tiles = ByteBuffer.allocateDirect(sources.size * TILE_W * TILE_H * 4)
-        val tile = createBitmap(TILE_W, TILE_H, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(tile)
-        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-        val dst = Rect(0, 0, TILE_W, TILE_H)
-        var count = 0
-        tile.useBitmap {
+    ): Pair<File?, List<String>> {
+        val file = File(workDir, "contact_sheet.webp")
+        file.delete()
+        if (sources.isEmpty()) return null to emptyList()
+        val cols = ceil(sqrt(sources.size.toDouble())).toInt()
+        val rows = (sources.size + cols - 1) / cols
+        val w = when {
+            cols <= 10 -> 256
+            cols <= 15 -> 192
+            else -> minOf(128, 2880 / cols / 4 * 4).coerceAtLeast(36)
+        }
+        val h = w * 3 / 4
+        if (cols * w > 4096) throw IOException("Too many previews for one overview")
+        val ids = mutableListOf<String>()
+        val sheet = createBitmap(cols * w, rows * h, Bitmap.Config.ARGB_8888)
+        sheet.useBitmap { image ->
+            val canvas = Canvas(image)
+            val paint = Paint(Paint.FILTER_BITMAP_FLAG)
             coroutineScope {
                 sources.chunked(4).forEach { group ->
-                    val images = group.map { file -> async(Dispatchers.Default) { decode(file, true) } }
-                    images.forEach { image ->
-                        image.await()?.useBitmap { bmp ->
-                            val scale = maxOf(TILE_W / bmp.width.toFloat(), TILE_H / bmp.height.toFloat())
-                            val cw = (TILE_W / scale).toInt()
-                            val ch = (TILE_H / scale).toInt()
-                            canvas.drawColor(Color.BLACK)
-                            canvas.drawBitmap(bmp, Rect((bmp.width - cw) / 2, (bmp.height - ch) / 2, (bmp.width + cw) / 2, (bmp.height + ch) / 2), dst, paint)
-                            tile.copyPixelsToBuffer(tiles)
-                            count++
+                    val images = group.map { preview -> async(Dispatchers.Default) { decode(preview.file, w, h) } }
+                    images.forEachIndexed { index, result ->
+                        result.await()?.useBitmap { bmp ->
+                            val x = ids.size % cols * w
+                            val y = ids.size / cols * h
+                            val scale = maxOf(w.toFloat() / bmp.width, h.toFloat() / bmp.height)
+                            val cw = (w / scale).roundToInt().coerceIn(1, bmp.width)
+                            val ch = (h / scale).roundToInt().coerceIn(1, bmp.height)
+                            val left = (bmp.width - cw) / 2
+                            val top = (bmp.height - ch) / 2
+                            canvas.drawBitmap(bmp, Rect(left, top, left + cw, top + ch), Rect(x, y, x + w, y + h), paint)
+                            ids += group[index].id
                         }
                         onTile()
                     }
                 }
             }
-        }
-        if (count == 0) return null
-        tiles.rewind()
-        val cols = minOf(8, ceil(sqrt(count.toDouble())).toInt())
-        val rows = (count + cols - 1) / cols
-        val out = ByteBuffer.allocateDirect(cols * TILE_W * rows * TILE_H * 4)
-        if (!NativeBridge.buildContactSheetRgba(tiles, TILE_W, TILE_H, cols, rows, count, out)) return null
-        out.rewind()
-        val sheet = createBitmap(cols * TILE_W, rows * TILE_H, Bitmap.Config.ARGB_8888)
-        val file = File(workDir, "contact_sheet.webp")
-        val tmp = File(workDir, "contact_sheet.webp.tmp")
-        sheet.useBitmap { image ->
-            image.copyPixelsFromBuffer(out)
+            if (ids.isEmpty()) return null to emptyList()
+            val pixels = ByteBuffer.allocateDirect(image.byteCount)
+            image.copyPixelsToBuffer(pixels)
+            pixels.rewind()
+            check(NativeBridge.buildContactSheetRgba(pixels, w, h, cols, rows, ids.toTypedArray())) { "Could not label the overview" }
+            image.copyPixelsFromBuffer(pixels)
+            val tmp = File(file.path + ".tmp")
             tmp.outputStream().use { check(image.compress(Bitmap.CompressFormat.WEBP_LOSSY, 85, it)) }
+            Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
         }
-        Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
-        return file
+        return file to ids
     }
 
     private fun writeThumbs(
@@ -522,7 +578,7 @@ class SessionStore(context: Context, private val scope: CoroutineScope) {
         dir.mkdirs()
         return sources.mapIndexedNotNull { i, src ->
             val out = File(dir, "$i.webp")
-            val bmp = decode(src, false)
+            val bmp = decode(src)
             onEach()
             bmp ?: return@mapIndexedNotNull null
             bmp.useBitmap { image ->
@@ -541,11 +597,11 @@ private inline fun Bitmap.useBitmap(block: (Bitmap) -> Unit) {
     }
 }
 
-private fun decode(file: File, crop: Boolean): Bitmap? = try {
+private fun decode(file: File, tileWidth: Int = 0, tileHeight: Int = 0): Bitmap? = try {
     ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder, info, _ ->
         val w = info.size.width
         val h = info.size.height
-        val scale = if (crop) maxOf(TILE_W.toFloat() / w, TILE_H.toFloat() / h) else THUMB_PX.toFloat() / maxOf(w, h)
+        val scale = if (tileWidth > 0) maxOf(tileWidth.toFloat() / w, tileHeight.toFloat() / h) else THUMB_PX.toFloat() / maxOf(w, h)
         if (scale < 1f) decoder.setTargetSize((w * scale).roundToInt().coerceAtLeast(1), (h * scale).roundToInt().coerceAtLeast(1))
         decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
     }
@@ -588,7 +644,7 @@ private fun deviceJson() = JSONObject()
     .put("android_sdk", Build.VERSION.SDK_INT)
     .put("android_release", Build.VERSION.RELEASE)
 
-private fun settingsJson(s: SettingsState) = JSONObject()
+internal fun settingsJson(s: SettingsState) = JSONObject()
     .put("photo_format", s.photoFormat.name)
     .put("max_resolution", s.maxResolution)
     .put("lossless_raw", s.losslessRaw)

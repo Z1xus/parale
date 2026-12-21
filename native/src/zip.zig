@@ -92,7 +92,7 @@ fn trailer(w: *std.Io.Writer, count: u64, cd_offset: u64, cd_size: u64) std.Io.W
 }
 
 pub fn packStore(names: []const [:0]const u8, srcs: []const [:0]const u8, out_path: [*:0]const u8, progress: ?Progress) file.Error!u64 {
-    if (names.len != srcs.len) return error.InvalidArgument;
+    if (names.len != srcs.len or names.len > std.math.maxInt(u32)) return error.InvalidArgument;
     for (names) |n| if (n.len == 0 or n.len > 0xFFFF) return error.InvalidArgument;
     const alloc = std.heap.c_allocator;
     const entries = alloc.alloc(Entry, names.len) catch return error.OutOfMemory;
@@ -102,7 +102,8 @@ pub fn packStore(names: []const [:0]const u8, srcs: []const [:0]const u8, out_pa
         const fd = try file.openRead(src);
         defer file.close(fd);
         e.* = .{ .size = try file.size(fd) };
-        total += e.size;
+        total = std.math.add(u64, total, e.size) catch return error.Unsupported;
+        if (total > std.math.maxInt(i64)) return error.Unsupported;
     }
     const bufs = alloc.create(Buffers) catch return error.OutOfMemory;
     defer alloc.destroy(bufs);
@@ -144,6 +145,7 @@ pub fn packStore(names: []const [:0]const u8, srcs: []const [:0]const u8, out_pa
     for (names, entries) |name, e| header(w, true, name, e, time) catch return error.WriteFailed;
     trailer(w, count, cd_offset, sink.total() - cd_offset) catch return error.WriteFailed;
     try sink.flush();
-    if (progress) |p| _ = p.call(p.ctx, count -| 1, count, written, total);
+    if (std.c.fsync(out) != 0) return error.WriteFailed;
+    if (progress) |p| if (!p.call(p.ctx, count -| 1, count, written, total)) return error.Cancelled;
     return sink.total();
 }

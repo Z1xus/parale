@@ -1,6 +1,5 @@
 package us.z1x.parale.capture
 
-import android.graphics.Bitmap
 import android.graphics.ColorSpace
 import android.graphics.ImageDecoder
 import android.graphics.ImageFormat
@@ -10,7 +9,6 @@ import android.hardware.camera2.TotalCaptureResult
 import android.util.Rational
 import android.view.Surface
 import java.io.File
-import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.util.Locale
 import kotlin.math.max
@@ -23,6 +21,7 @@ import us.z1x.parale.core.PreviewSize
 import us.z1x.parale.core.SessionFiles
 import us.z1x.parale.core.SettingsState
 import us.z1x.parale.core.ShotRecord
+import us.z1x.parale.core.writePreview
 
 internal sealed interface ImagePart
 
@@ -67,7 +66,7 @@ internal sealed interface Assembly {
 internal class Shot(
     val files: SessionFiles,
     val captureOrientationDeg: Int,
-    val index: Int,
+    val nextIndex: () -> Int,
     val settings: SettingsState,
     val gravity: FloatArray,
     val angularVel: Float,
@@ -79,10 +78,10 @@ internal class Shot(
     var assembly: Assembly = Assembly.Queued
 }
 
-internal fun writePhoto(shot: Shot, parts: Assembly.Awaiting, result: TotalCaptureResult, c: CameraCharacteristics, blur: Float): ShotRecord {
+internal fun writePhoto(shot: Shot, index: Int, parts: Assembly.Awaiting, result: TotalCaptureResult, c: CameraCharacteristics, blur: Float): ShotRecord {
     val raw = (parts.raw as? Slot.Ready)?.value
     val still = (parts.still as? Slot.Ready)?.value
-    val name = "%04d".format(Locale.US, shot.index)
+    val name = "%04d".format(Locale.US, index)
     val physical = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) ?: parts.physicalId
     val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: checkNotNull(parts.timestamp)
     val exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
@@ -142,7 +141,6 @@ internal fun writePhoto(shot: Shot, parts: Assembly.Awaiting, result: TotalCaptu
                 bytes += length()
             }
         }
-    if (rawFile == null && stillFile == null) error("The photo data was lost")
     val previewFile =
         still?.takeIf { shot.settings.previewSize != PreviewSize.OFF }?.let { s ->
             val preview = shot.files.preview(name)
@@ -188,7 +186,12 @@ internal fun writePhoto(shot: Shot, parts: Assembly.Awaiting, result: TotalCaptu
         timestampNs = ts,
         cameraId = parts.cameraId,
         physicalId = physical,
-        format = shot.settings.photoFormat.name,
+        format = when {
+            stillFile == null -> "RAW_DNG"
+            stillFile.extension == "jpg" -> if (rawFile == null) "JPEG" else "RAW_AND_JPEG"
+            rawFile == null -> if (still.format == ImageFormat.HEIC) "HEIC" else "HEIC_10"
+            else -> "RAW_AND_HEIC"
+        },
         rawPath = rawFile?.path,
         previewPath = previewFile?.path,
         heicPath = stillFile?.path,
@@ -207,7 +210,7 @@ internal fun writePhoto(shot: Shot, parts: Assembly.Awaiting, result: TotalCaptu
     )
 }
 
-internal fun writeWebp(
+private fun writeWebp(
     bytes: ByteArray,
     target: Int,
     out: File,
@@ -220,11 +223,7 @@ internal fun writeWebp(
             decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
         }
     try {
-        out.parentFile?.mkdirs()
-        FileOutputStream(out).use { if (!bitmap.compress(Bitmap.CompressFormat.WEBP_LOSSY, 90, it)) throw java.io.IOException() }
-    } catch (e: Exception) {
-        out.delete()
-        throw e
+        bitmap.writePreview(out)
     } finally {
         bitmap.recycle()
     }

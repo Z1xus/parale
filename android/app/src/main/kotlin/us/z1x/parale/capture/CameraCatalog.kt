@@ -9,7 +9,6 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
-import kotlinx.coroutines.flow.first
 import us.z1x.parale.core.CameraSpec
 import us.z1x.parale.core.FrozenList
 import us.z1x.parale.core.LensOption

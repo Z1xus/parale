@@ -22,10 +22,11 @@ import java.util.Locale
 import java.util.concurrent.Executors
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import us.z1x.parale.bridge.NativeBridge
@@ -103,7 +104,7 @@ class DepthEngine(
         view.onResume()
     }
 
-    fun stopAndExportPlanes(): Int? {
+    suspend fun stopAndExportPlanes(): Int? {
         val current = state
         val renderer = when (current) {
             is State.Prepared -> current.renderer
@@ -111,9 +112,15 @@ class DepthEngine(
             else -> return null
         }
         state = State.Stopping
+        if (current is State.Running) current.view.onPause()
+        return withContext(Dispatchers.IO) {
+            synchronized(renderer) { exportPlanes(renderer) }
+        }
+    }
+
+    private fun exportPlanes(renderer: Renderer): Int {
         val s = renderer.session
         try {
-            if (current is State.Running) current.view.onPause()
             val planes =
                 runCatching {
                     s.getAllTrackables(Plane::class.java).filter { it.trackingState != TrackingState.STOPPED && it.subsumedBy == null }
@@ -227,6 +234,7 @@ class DepthEngine(
         private var texture = 0
         private var bound = false
         private var lastDepthNs = 0L
+        private var lastImageNs = 0L
         private var width = 0
         private var height = 0
 
@@ -264,6 +272,7 @@ class DepthEngine(
             bound = false
         }
 
+        @Synchronized
         override fun onDrawFrame(gl: GL10?) {
             GLES30.glClearColor(0f, 0f, 0f, 1f)
             GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
@@ -300,6 +309,8 @@ class DepthEngine(
             try {
                 val confImage = runCatching { frame.acquireRawDepthConfidenceImage() }.getOrNull() ?: return
                 try {
+                    if (depthImage.timestamp <= lastImageNs) return
+                    lastImageNs = depthImage.timestamp
                     lastDepthNs = frame.timestamp
                     val w = depthImage.width
                     val h = depthImage.height

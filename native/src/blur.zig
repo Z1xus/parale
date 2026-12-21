@@ -16,6 +16,7 @@ fn lapAt(up: []const u8, mid: []const u8, dn: []const u8, x: usize) i32 {
 
 pub fn sharpness(y: []const u8, width: usize, height: usize, stride: usize) f32 {
     if (width < 8 or height < 8 or stride < width) return 0;
+    if (y.len < width or (y.len - width) / stride < height - 1) return 0;
     const x0 = @max(width / 4, 1);
     const x1 = @min(width - width / 4, width - 2);
     const y0 = @max(height / 4, 1);
@@ -40,7 +41,7 @@ pub fn sharpness(y: []const u8, width: usize, height: usize, stride: usize) f32 
             n += 16;
         }
         sum += @reduce(.Add, vs);
-        sq += @reduce(.Add, vq);
+        sq += @reduce(.Add, @as(@Vector(16, i64), vq));
         while (x < x1) : (x += 2) {
             const lap = lapAt(up, mid, dn, x);
             sum += lap;

@@ -28,5 +28,6 @@ pub fn gzipFile(src: [*:0]const u8, dst: [*:0]const u8) file.Error!u64 {
     if (gzclose(gz) != 0) return error.WriteFailed;
     const out = try file.openRead(dst);
     defer file.close(out);
+    if (std.c.fsync(out) != 0) return error.WriteFailed;
     return file.size(out);
 }

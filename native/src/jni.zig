@@ -63,7 +63,7 @@ fn floats(env: Env, arr: c.jfloatArray, comptime n: usize, default: [n]f32) [n]f
 }
 
 fn session(handle: c.jlong) ?*imu.Session {
-    return if (handle == 0) null else @ptrFromInt(@as(usize, @intCast(handle)));
+    return if (handle == 0) null else @ptrFromInt(@as(usize, @bitCast(handle)));
 }
 
 fn positive(v: c.jint) ?usize {
@@ -84,7 +84,7 @@ export fn Java_us_z1x_parale_bridge_NativeBridge_startImuSession(env: Env, _: c.
     const b = Utf.get(env, env_path) orelse return 0;
     defer b.release();
     const s = imu.start(a.ptr, b.ptr, max_rate_hz, use_direct != 0, record_mag != 0, record_baro != 0) orelse return 0;
-    return @intCast(@intFromPtr(s));
+    return @bitCast(@intFromPtr(s));
 }
 
 export fn Java_us_z1x_parale_bridge_NativeBridge_stopImuSession(env: Env, _: c.jobject, handle: c.jlong) c.jlongArray {
@@ -96,7 +96,7 @@ export fn Java_us_z1x_parale_bridge_NativeBridge_stopImuSession(env: Env, _: c.j
 
 export fn Java_us_z1x_parale_bridge_NativeBridge_pollMotionState(env: Env, _: c.jobject, handle: c.jlong, out_floats: c.jfloatArray) c.jboolean {
     const s = session(handle) orelse return 0;
-    var buf: [8]f32 = undefined;
+    var buf: [8]f32 = @splat(0);
     const n = @min(arrayLen(env, out_floats), buf.len);
     const ready = imu.poll(s, buf[0..n]);
     if (n > 0) env.*.*.SetFloatArrayRegion.?(env, out_floats, 0, @intCast(n), &buf);
@@ -167,7 +167,6 @@ export fn Java_us_z1x_parale_bridge_NativeBridge_scoreSharpnessLuma(env: Env, _:
     const w = positive(width) orelse return 0;
     const h = positive(height) orelse return 0;
     const stride = positive(row_stride) orelse return 0;
-    if (stride < w or y.len < (h - 1) * stride + w) return 0;
     return blur.sharpness(y, w, h, stride);
 }
 
@@ -216,6 +215,7 @@ export fn Java_us_z1x_parale_bridge_NativeBridge_packStoreZip(env: Env, _: c.job
     var cb: Callback = .{ .env = env, .obj = progress_callback, .method = null };
     if (progress_callback != null) {
         const cls = env.*.*.GetObjectClass.?(env, progress_callback);
+        if (cls == null) return code(error.InvalidArgument);
         cb.method = env.*.*.GetMethodID.?(env, cls, "onProgress", "(IIJJ)V");
         env.*.*.DeleteLocalRef.?(env, cls);
         if (cb.method == null) return code(error.InvalidArgument);
@@ -242,13 +242,17 @@ export fn Java_us_z1x_parale_bridge_NativeBridge_compressFileGzip(env: Env, _: c
     return result(compress.gzipFile(src.ptr, dst.ptr));
 }
 
-export fn Java_us_z1x_parale_bridge_NativeBridge_buildContactSheetRgba(env: Env, _: c.jobject, tile_pixels: c.jobject, tile_w: c.jint, tile_h: c.jint, cols: c.jint, rows: c.jint, count: c.jint, out_rgba: c.jobject) c.jboolean {
-    const tiles = directBuffer(env, tile_pixels) orelse return 0;
-    const out = directBuffer(env, out_rgba) orelse return 0;
+export fn Java_us_z1x_parale_bridge_NativeBridge_buildContactSheetRgba(env: Env, _: c.jobject, pixels: c.jobject, tile_w: c.jint, tile_h: c.jint, cols: c.jint, rows: c.jint, ids: c.jobjectArray) c.jboolean {
+    const rgba = directBuffer(env, pixels) orelse return 0;
     const w = positive(tile_w) orelse return 0;
     const h = positive(tile_h) orelse return 0;
     const nc = positive(cols) orelse return 0;
     const nr = positive(rows) orelse return 0;
-    if (count < 0) return 0;
-    return @intFromBool(contact.contactSheet(tiles, w, h, nc, nr, @intCast(count), out));
+    if (ids == null) return 0;
+    const labels = strings(env, ids, arrayLen(env, ids)) orelse return 0;
+    defer {
+        freeStrings(labels);
+        alloc.free(labels);
+    }
+    return @intFromBool(contact.contactSheet(rgba, w, h, nc, nr, labels));
 }

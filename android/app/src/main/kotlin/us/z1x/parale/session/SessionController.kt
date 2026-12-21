@@ -25,6 +25,7 @@ import kotlinx.coroutines.withContext
 import us.z1x.parale.archive.Exporter
 import us.z1x.parale.archive.SessionStore
 import us.z1x.parale.archive.Snapshot
+import us.z1x.parale.archive.settingsJson
 import us.z1x.parale.capture.CameraEngine
 import us.z1x.parale.capture.DepthEngine
 import us.z1x.parale.capture.SensorHub
@@ -53,6 +54,7 @@ private sealed interface SessionState {
 }
 
 private class Capture(val files: SessionFiles, val settings: SettingsState, var cameraId: String) {
+    val captureSettings = settingsJson(settings)
     val createdMs = System.currentTimeMillis()
     val startNs = SystemClock.elapsedRealtimeNanos()
     val shots = mutableListOf<ShotRecord>()
@@ -61,7 +63,7 @@ private class Capture(val files: SessionFiles, val settings: SettingsState, var 
     val segments = mutableListOf<SegmentRecord>()
     var hud by mutableStateOf(CaptureHudState())
     var shotIndex = 0
-    var videoIndex = 0
+    var videoAttempt = 0L
     var nextDepth = 1
     var shotBytes = 0L
     var otherBytes = 0L
@@ -102,6 +104,9 @@ class SessionController(app: Application) : AndroidViewModel(app) {
     val store = SessionStore(app, scope)
     val exporter = Exporter(app)
     val previewSize = camera.previewSize
+    val pendingWriteCount = camera.pendingWriteCount
+    var recovery by mutableStateOf<FinishProgress?>(null)
+        private set
     val hasRearSpectral = sensors.hasRearSpectral
     private var state by mutableStateOf<SessionState>(SessionState.Inactive)
     private val active get() = (state as? SessionState.Active)?.run
@@ -130,7 +135,7 @@ class SessionController(app: Application) : AndroidViewModel(app) {
         scope.launch { transitions.withLock { block() } }
     }
 
-    private fun lensId() = camera.lenses.getOrNull(camera.activeLensIndex.value)?.cameraId.orEmpty()
+    private fun lensId() = camera.lenses[camera.activeLensIndex.value].cameraId
 
     fun preWarm() {
         if (visible && state == SessionState.Inactive) camera.preWarmOpen()
@@ -140,6 +145,12 @@ class SessionController(app: Application) : AndroidViewModel(app) {
         if (state != SessionState.Inactive) return
         state = SessionState.Starting
         serial {
+            val cameraId = camera.initialCameraId()
+            if (cameraId == null) {
+                state = SessionState.Inactive
+                message = "No rear camera is available"
+                return@serial
+            }
             val files = try {
                 store.createSession()
             } catch (e: Exception) {
@@ -148,7 +159,7 @@ class SessionController(app: Application) : AndroidViewModel(app) {
                 message = e.message ?: "Could not start the scan"
                 return@serial
             }
-            val run = Capture(files, prefs.state.value, lensId())
+            val run = Capture(files, prefs.state.value, cameraId)
             val started = withContext(Dispatchers.IO) { sensors.startSession(files.imu.path, files.env.path, run.settings) }
             if (!started) message = "Motion sensors are off"
             state = SessionState.Active(run)
@@ -236,7 +247,7 @@ class SessionController(app: Application) : AndroidViewModel(app) {
     }
 
     private fun snapshot(run: Capture) = with(run) {
-        Snapshot(files, createdMs, startNs, camera.specs, shots.toList(), videos.toList(), depths.toList(), segments.toList(), depths.isNotEmpty() || segments.any { it.mode == "arcore" })
+        Snapshot(files, createdMs, startNs, camera.specs, shots.toList(), videos.toList(), depths.toList(), segments.toList(), depths.isNotEmpty() || segments.any { it.mode == "arcore" }, captureSettings)
     }
 
     fun shoot() {
@@ -244,7 +255,7 @@ class SessionController(app: Application) : AndroidViewModel(app) {
         if (!visible || run.hud.mode != ActiveMode.Camera) return
         val motion = FloatArray(8).also { sensors.pollMotion(it) }
         camera.captureStill(
-            run.files, run.shotIndex++, run.settings, run.hud.deviceOrientationDeg, motion.copyOf(3), motion[6], sensors.latestAmbientCct.value,
+            run.files, { run.shotIndex++ }, run.settings, run.hud.deviceOrientationDeg, motion.copyOf(3), motion[6], sensors.latestAmbientCct.value,
             onQueued = { scope.launch { run.hud = run.hud.copy(flashTick = run.hud.flashTick + 1) } },
             onSaved = { shot ->
                 run.shots += shot
@@ -256,31 +267,32 @@ class SessionController(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    fun startVideo() {
-        val run = active ?: return
-        if (!visible || run.hud.mode != ActiveMode.Camera) return
+    fun startVideo(): Boolean {
+        val run = active ?: return false
+        if (!visible || run.hud.mode != ActiveMode.Camera) return false
         run.hud = run.hud.copy(mode = ActiveMode.Video(), videoElapsedMs = 0)
-        val index = run.videoIndex++
+        val attempt = ++run.videoAttempt
         camera.startVideo(
             run.files,
-            index,
+            run.videos.size,
             run.settings,
             run.hud.deviceOrientationDeg,
             onStarted = {
                 scope.launch {
                     val clip = run.hud.mode as? ActiveMode.Video ?: return@launch
-                    if (run.videoIndex == index + 1) run.hud = run.hud.copy(mode = clip.copy(startedMs = SystemClock.elapsedRealtime()))
+                    if (run.videoAttempt == attempt) run.hud = run.hud.copy(mode = clip.copy(startedMs = SystemClock.elapsedRealtime()))
                 }
             },
             onError = { error ->
                 serial {
-                    if (active === run && run.videoIndex == index + 1) {
+                    if (active === run && run.videoAttempt == attempt) {
                         message = error
                         if (run.hud.mode is ActiveMode.Video) stopMode(run, false)
                     }
                 }
             },
         )
+        return true
     }
 
     fun lockVideo() {
@@ -352,7 +364,7 @@ class SessionController(app: Application) : AndroidViewModel(app) {
 
             is ActiveMode.Depth -> {
                 run.hud = run.hud.copy(mode = mode.copy(stopping = true))
-                run.nextDepth = withContext(Dispatchers.IO) { depth.stopAndExportPlanes() } ?: run.nextDepth
+                run.nextDepth = depth.stopAndExportPlanes() ?: run.nextDepth
                 run.split(lensId())
             }
 
@@ -367,11 +379,13 @@ class SessionController(app: Application) : AndroidViewModel(app) {
 
     fun selectLens(index: Int) {
         val run = active ?: return
-        val lens = camera.lenses.getOrNull(index) ?: return
-        if (!visible || run.hud.mode != ActiveMode.Camera || run.hud.activeLensIndex == index || camera.pendingWriteCount.value != 0) return
-        run.hud = run.hud.copy(activeLensIndex = index)
-        camera.switchLens(index)
-        run.split(lens.cameraId)
+        serial {
+            if (active !== run || !visible || run.hud.mode != ActiveMode.Camera) return@serial
+            val id = camera.switchLens(index) ?: return@serial
+            run.hud = run.hud.copy(activeLensIndex = index, focusPointX = -1f, focusPointY = -1f)
+            run.split(id)
+            store.persist(snapshot(run))
+        }
     }
 
     fun focus(x: Float, y: Float, lock: Boolean) {
@@ -397,19 +411,19 @@ class SessionController(app: Application) : AndroidViewModel(app) {
         state = if (action == End.Finish) SessionState.Finishing(FinishProgress(FinishStage.STOPPING_VIDEO, detail = "Stopping")) else SessionState.Discarding
         try {
             stopMode(run, action == End.Discard)
-            val end = run.split(lensId())
-            val stats = withContext(Dispatchers.IO) { sensors.stopSession() }
             camera.waitForPendingWrites { done, total ->
                 if (action == End.Finish && total > 0) state = SessionState.Finishing(FinishProgress(FinishStage.COMPRESSING_RAW, done.toFloat() / total, detail = "Compressing RAW ($done / $total)"))
             }
+            val end = run.split(lensId())
             camera.closeCamera()
+            val stats = withContext(Dispatchers.IO) { sensors.stopSession() }
             val final = snapshot(run)
             if (action != End.Finish) {
                 store.closeSession(final, action == End.Discard)
                 state = SessionState.Inactive
                 return
             }
-            val summary = store.finishSession(final, end, stats.imuSamples, stats.envSamples, stats.dropped, run.settings) { update ->
+            val summary = store.finishSession(final, end, stats.imuSamples, stats.envSamples, stats.dropped) { update ->
                 scope.launch { if (state is SessionState.Finishing) state = SessionState.Finishing(update) }
             }
             state = SessionState.Finished(summary)
@@ -442,8 +456,18 @@ class SessionController(app: Application) : AndroidViewModel(app) {
     }
 
     fun recover(summary: SessionSummary) {
+        if (recovery != null || !summary.incomplete) return
+        recovery = FinishProgress(FinishStage.WRITING_INDEX, detail = "Recovering scan")
         scope.launch {
-            runCatching { store.recover(summary, prefs.state.value) }.onFailure { message = it.message ?: "Could not recover" }
+            try {
+                store.recover(summary, prefs.state.value) { update ->
+                    scope.launch { if (recovery != null) recovery = update }
+                }
+            } catch (e: Exception) {
+                message = e.message ?: "Could not recover"
+            } finally {
+                recovery = null
+            }
         }
     }
 

@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const font = [10][7]u5{
+const font = [11][7]u5{
     .{ 0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E },
     .{ 0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E },
     .{ 0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F },
@@ -11,6 +11,7 @@ const font = [10][7]u5{
     .{ 0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08 },
     .{ 0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E },
     .{ 0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C },
+    .{ 0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04 },
 };
 
 const background = [4]u8{ 18, 18, 18, 255 };
@@ -42,14 +43,16 @@ fn drawBorder(cell: Cell) void {
     cell.fill(cell.w - border_px, border_px, border_px, cell.h - 2 * border_px, border);
 }
 
-fn drawLabel(cell: Cell, number: usize) void {
+fn drawLabel(cell: Cell, label: []const u8) bool {
+    if (label.len == 0 or label.len > cell.w / 6) return false;
     const s = std.math.clamp(cell.w / 120, 1, 6);
     const ph = 13 * s;
     const r = ph / 2;
-    const pw = 17 * s + 2 * r;
-    const ox = border_px + 3 * s;
+    const text_w = (6 * label.len - 1) * s;
+    const pw = @min(text_w + 2 * r, cell.w - 2 * border_px);
+    const ox = border_px + @min(3 * s, cell.w - 2 * border_px - pw);
     const oy = border_px + 3 * s;
-    if (ox + pw + border_px > cell.w or oy + ph + border_px > cell.h) return;
+    if (text_w > pw or oy + ph + border_px > cell.h) return false;
     const rf: f32 = @floatFromInt(ph);
     const radius = rf / 2;
     const right: f32 = @floatFromInt(pw - r);
@@ -63,34 +66,34 @@ fn drawLabel(cell: Cell, number: usize) void {
             for (p[0..3]) |*ch| ch.* = @intCast(@as(u16, ch.*) * 40 / 255 + 8);
         }
     }
-    const digits = [3]usize{ number / 100 % 10, number / 10 % 10, number % 10 };
-    for (digits, 0..) |d, k| {
+    for (label, 0..) |ch, k| {
+        const d = switch (ch) {
+            '0'...'9' => ch - '0',
+            'V', 'v' => 10,
+            else => return false,
+        };
         for (font[d], 0..) |bits, gy| {
             for (0..5) |gx| {
                 if ((bits >> @intCast(4 - gx)) & 1 == 0) continue;
-                cell.fill(ox + r + k * 6 * s + gx * s, oy + 3 * s + gy * s, s, s, ink);
+                cell.fill(ox + (pw - text_w) / 2 + k * 6 * s + gx * s, oy + 3 * s + gy * s, s, s, ink);
             }
         }
     }
+    return true;
 }
 
-pub fn contactSheet(tiles: []const u8, tile_w: usize, tile_h: usize, cols: usize, rows: usize, count: usize, out: []u8) bool {
-    if (tile_w <= 2 * border_px or tile_h <= 2 * border_px or cols == 0 or rows == 0 or count > cols * rows) return false;
-    const tile_bytes = tile_w * tile_h * 4;
-    const stride = cols * tile_w;
-    const total = stride * rows * tile_h;
-    if (tiles.len < count * tile_bytes or out.len < total * 4) return false;
-    const px = std.mem.bytesAsSlice([4]u8, out[0 .. total * 4]);
-    for (count..cols * rows) |i| {
-        const cell = Cell{ .px = px, .stride = stride, .x = i % cols * tile_w, .y = i / cols * tile_h, .w = tile_w, .h = tile_h };
-        cell.fill(0, 0, tile_w, tile_h, background);
-    }
-    for (0..count) |i| {
-        const cell = Cell{ .px = px, .stride = stride, .x = i % cols * tile_w, .y = i / cols * tile_h, .w = tile_w, .h = tile_h };
-        const src = tiles[i * tile_bytes ..][0..tile_bytes];
-        for (0..tile_h) |y| @memcpy(std.mem.sliceAsBytes(px[(cell.y + y) * stride + cell.x ..][0..tile_w]), src[y * tile_w * 4 ..][0 .. tile_w * 4]);
+pub fn contactSheet(rgba: []u8, tile_w: usize, tile_h: usize, cols: usize, rows: usize, labels: []const [:0]const u8) bool {
+    if (tile_w <= 2 * border_px or tile_h <= 2 * border_px or cols == 0 or rows == 0) return false;
+    if (rgba.len / 4 / tile_w / tile_h / cols < rows or labels.len > cols * rows) return false;
+    const px = std.mem.bytesAsSlice([4]u8, rgba[0 .. cols * rows * tile_w * tile_h * 4]);
+    for (0..cols * rows) |i| {
+        const cell = Cell{ .px = px, .stride = cols * tile_w, .x = i % cols * tile_w, .y = i / cols * tile_h, .w = tile_w, .h = tile_h };
+        if (i >= labels.len) {
+            cell.fill(0, 0, tile_w, tile_h, background);
+            continue;
+        }
         drawBorder(cell);
-        drawLabel(cell, i + 1);
+        if (!drawLabel(cell, labels[i])) return false;
     }
     return true;
 }

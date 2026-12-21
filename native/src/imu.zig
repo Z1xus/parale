@@ -237,12 +237,10 @@ const Direct = struct {
             const counter: u32 = @bitCast(@atomicLoad(i32, &e.counter, .acquire));
             if (counter == 0) return;
             const gap: i32 = @bitCast(counter -% d.expect);
-            if (d.expect != 0) {
-                if (gap < 0) return;
-                s.dropped += @intCast(gap);
-            }
+            if (d.expect != 0 and gap < 0) return;
             const copy = e.*;
             if (@atomicLoad(i32, &e.counter, .acquire) != copy.counter or @as(u32, @bitCast(copy.counter)) != counter) continue;
+            if (d.expect != 0) s.dropped += @intCast(gap);
             d.expect = counter +% 1;
             if (d.expect == 0) d.expect = 1;
             d.pos = (d.pos + 1) % ring_events;

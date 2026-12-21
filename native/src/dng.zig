@@ -305,9 +305,13 @@ const Buffers = struct {
 };
 
 pub fn write(p: Params, out_path: [*:0]const u8) file.Error!u64 {
+    if (p.width == 0 or p.height == 0 or p.width > std.math.maxInt(u32) / 2 / p.height) return error.InvalidArgument;
+    if (p.exposure_ns > @as(i64, std.math.maxInt(u32)) * 1_000_000) return error.InvalidArgument;
+    if (!std.math.isFinite(p.aperture) or !std.math.isFinite(p.focal_mm)) return error.InvalidArgument;
+    for (p.color_matrix) |v| if (!std.math.isFinite(v)) return error.InvalidArgument;
     const row_bytes = packedRowBytes(p.pixel_format, p.width) orelse return error.Unsupported;
-    if (p.width == 0 or p.height == 0 or p.cfa > 3 or p.row_stride < row_bytes) return error.InvalidArgument;
-    if (p.raw.len < (p.height - 1) * p.row_stride + row_bytes) return error.InvalidArgument;
+    if (p.cfa > 3 or p.row_stride < row_bytes) return error.InvalidArgument;
+    if (p.raw.len < row_bytes or (p.raw.len - row_bytes) / p.row_stride < p.height - 1) return error.InvalidArgument;
     const comps: u8 = if (p.width % 2 == 0) 2 else 1;
     const lossless = p.lossless and p.height <= 0xFFFF and p.width / comps <= 0xFFFF;
 
@@ -424,6 +428,7 @@ pub fn write(p: Params, out_path: [*:0]const u8) file.Error!u64 {
     try out.finish();
     w.writeAll(&.{ 0xFF, 0xD9 }) catch return error.WriteFailed;
     try sink.flush();
+    if (sink.total() > std.math.maxInt(u32)) return error.Unsupported;
     var count: [4]u8 = undefined;
     std.mem.writeInt(u32, &count, @intCast(sink.total() - strip_at), .little);
     try file.pwriteAll(fd, &count, strip_count_pos);

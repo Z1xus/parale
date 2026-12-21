@@ -1,8 +1,8 @@
 package us.z1x.parale.ui
 
 import android.content.Intent
-import android.net.Uri
 import android.provider.DocumentsContract
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -30,6 +30,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
 import us.z1x.parale.BuildConfig
 import us.z1x.parale.R
 import us.z1x.parale.core.ImuRateMode
@@ -58,11 +59,17 @@ fun SettingsScreen(
     val picker =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
             if (uri != null) {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
-                )
-                onChange { it.copy(exportTreeUri = uri.toString()) }
+                runCatching {
+                    DocumentsContract.getTreeDocumentId(uri)
+                    context.contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                    )
+                }.onSuccess {
+                    onChange { it.copy(exportTreeUri = uri.toString()) }
+                }.onFailure {
+                    Toast.makeText(context, "Cannot use this folder", Toast.LENGTH_SHORT).show()
+                }
             }
         }
     val spectral = if (hasRearSpectral) 1 else 0
@@ -70,7 +77,8 @@ fun SettingsScreen(
     val custom = settings.exportTreeUri.isNotEmpty()
     val folder =
         if (custom) {
-            DocumentsContract.getTreeDocumentId(Uri.parse(settings.exportTreeUri)).substringAfter(':').ifEmpty { "Storage" }
+            runCatching { DocumentsContract.getTreeDocumentId(settings.exportTreeUri.toUri()).substringAfter(':').ifEmpty { "Storage" } }
+                .getOrDefault("Folder unavailable")
         } else {
             "Downloads/parale"
         }

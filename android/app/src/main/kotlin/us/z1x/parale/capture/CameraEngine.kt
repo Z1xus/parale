@@ -31,11 +31,7 @@ import android.util.Log
 import android.util.Range
 import android.util.Size
 import android.view.Surface
-import java.io.BufferedOutputStream
 import java.io.File
-import java.io.FileOutputStream
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.util.Locale
 import java.util.concurrent.Executor
 import java.util.concurrent.LinkedBlockingQueue
@@ -52,7 +48,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import us.z1x.parale.bridge.NativeBridge
-import us.z1x.parale.core.FRAME_BYTES
 import us.z1x.parale.core.LensOption
 import us.z1x.parale.core.PhotoFormat
 import us.z1x.parale.core.PreviewSize
@@ -62,6 +57,7 @@ import us.z1x.parale.core.ShotRecord
 import us.z1x.parale.core.VideoFps
 import us.z1x.parale.core.VideoRecord
 import us.z1x.parale.core.VideoResolution
+import us.z1x.parale.core.writeVideoPreview
 
 class CameraEngine(
     context: Context,
@@ -91,17 +87,10 @@ class CameraEngine(
         val onStarted: () -> Unit,
         val onError: (String) -> Unit,
     ) {
-        val frames = BufferedOutputStream(FileOutputStream(framesFile), 1 shl 16)
-        val entry: ByteBuffer = ByteBuffer.allocate(FRAME_BYTES).order(ByteOrder.LITTLE_ENDIAN)
-        var snapshot: ImageReader? = null
-        var frameCount = 0
-        var startNs = 0L
-        var endNs = 0L
+        var started = false
 
         fun release() {
             encoder.release()
-            snapshot?.close()
-            runCatching { frames.close() }
             file.delete()
             framesFile.delete()
         }
@@ -151,7 +140,7 @@ class CameraEngine(
         class Still(val session: CameraCaptureSession, val keepStill: Boolean) : Stream
         class Starting(val rec: Recording) : Stream
         class Video(val session: CameraCaptureSession, val rec: Recording) : Stream
-        class Draining(val rec: Recording, val cancel: Boolean) : Stream {
+        class Draining(val rec: Recording, val cancel: Boolean, var closing: CameraCaptureSession?) : Stream {
             val waiters = mutableListOf<(VideoRecord?) -> Unit>()
         }
     }
@@ -231,30 +220,24 @@ class CameraEngine(
                 request: CaptureRequest,
                 result: TotalCaptureResult,
             ) {
-                if (session !== this@CameraEngine.session) return
+                val rec = when (val current = stream) {
+                    is Stream.Video -> current.rec.takeIf { current.session === session }
+                    is Stream.Draining -> current.rec.takeIf { current.closing === session }
+                    else -> null
+                } ?: return
                 lastResult = result
-                val rec = recording ?: return
                 val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
-                rec.entry.clear()
-                rec.entry
-                    .putLong(ts)
-                    .putLong(result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L)
-                    .putLong(result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) ?: 0L)
-                    .putFloat(result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f)
-                    .putInt(result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0)
-                try {
-                    rec.frames.write(rec.entry.array())
-                } catch (_: java.io.IOException) {
-                    beginStop(rec, true)
-                    return rec.onError("Could not save frame data")
-                }
-                rec.frameCount++
-                rec.endNs = ts
-                if (rec.startNs == 0L) {
-                    rec.startNs = ts
+                rec.encoder.frame(
+                    ts,
+                    result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L,
+                    result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) ?: 0L,
+                    result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f,
+                    result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0,
+                )
+                if (!rec.started) {
+                    rec.started = true
                     result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)?.let { rec.physicalId = it }
                     rec.onStarted()
-                    snapshot(rec)
                 }
             }
         }
@@ -313,6 +296,13 @@ class CameraEngine(
         handler.post { probe() }
     }
 
+    suspend fun initialCameraId(): String? = suspendCoroutine { continuation ->
+        handler.post {
+            if (lenses.isEmpty()) probe()
+            continuation.resume(lens?.cameraId)
+        }
+    }
+
     fun preWarmOpen() {
         handler.post {
             if (lenses.isEmpty()) probe()
@@ -337,12 +327,27 @@ class CameraEngine(
         }
     }
 
-    fun switchLens(index: Int) {
+    suspend fun switchLens(index: Int): String? = suspendCoroutine { continuation ->
         handler.post {
-            if (recording != null || inflight.isNotEmpty() || index !in lenses.indices || index == activeFlow.value || texture == null) return@post
+            val previous = activeFlow.value
+            if (recording != null || pendingFlow.value != 0 || index !in lenses.indices || index == previous || texture == null) {
+                return@post continuation.resume(null)
+            }
             activeFlow.value = index
             clearFocus()
-            if (lens?.cameraId == device?.id && stream is Stream.Still) setRepeating() else ensureOpen()
+            if (lens?.cameraId == device?.id && stream is Stream.Still) {
+                if (!setRepeating()) {
+                    activeFlow.value = previous
+                    return@post continuation.resume(null)
+                }
+            } else {
+                ensureOpen()
+                if (hardware == Device.Closed) {
+                    activeFlow.value = previous
+                    return@post continuation.resume(null)
+                }
+            }
+            continuation.resume(lens?.cameraId)
         }
     }
 
@@ -378,7 +383,7 @@ class CameraEngine(
             val trigger = request(d, c) ?: return@post
             trigger.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
             if (recording == null) trigger.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START)
-            runCatching { s.capture(trigger.build(), null, handler) }
+            runCatching { s.capture(trigger.build(), if (recording != null) videoCallback else null, handler) }
             if (lockAeAf) {
                 handler.postDelayed({
                     aeLocked = true
@@ -401,7 +406,7 @@ class CameraEngine(
             val c = catalog.chars(d.id) ?: return@post
             request(d, c)?.let { b ->
                 b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
-                runCatching { session?.capture(b.build(), null, handler) }
+                runCatching { session?.capture(b.build(), if (recording != null) videoCallback else null, handler) }
             }
             setRepeating()
         }
@@ -409,7 +414,7 @@ class CameraEngine(
 
     fun captureStill(
         files: SessionFiles,
-        shotIndex: Int,
+        nextIndex: () -> Int,
         settings: SettingsState,
         captureOrientationDeg: Int,
         gravity3: FloatArray,
@@ -419,14 +424,16 @@ class CameraEngine(
         onSaved: (ShotRecord) -> Unit,
         onError: (String) -> Unit,
     ) {
-        val shot = Shot(files, captureOrientationDeg, shotIndex, settings, gravity3, angularVel, ambientCct, onQueued, onSaved, onError)
+        if (pendingFlow.value >= MAX_PENDING) return onError("Still saving photos. Try again.")
+        pendingFlow.update { it + 1 }
         handler.post {
-            if (texture == null) return@post onError("The camera is not ready")
-            if (recording != null) return@post onError("Stop the video to take a photo")
-            if (pendingFlow.value >= MAX_PENDING) return@post onError("Still saving photos. Try again.")
+            if (texture == null || recording != null) {
+                pendingFlow.update { it - 1 }
+                return@post onError(if (texture == null) "The camera is not ready" else "Stop the video to take a photo")
+            }
+            val shot = Shot(files, captureOrientationDeg, nextIndex, settings, gravity3, angularVel, ambientCct, onQueued, onSaved, onError)
             this.settings = settings
             inflight += shot
-            pendingFlow.update { it + 1 }
             handler.postDelayed({ if (shot.assembly == Assembly.Queued) fail(shot, "Camera is not ready") }, shot, 4000)
             handler.postDelayed({ fail(shot, "The photo timed out") }, shot, 15000)
             ensureOpen()
@@ -471,7 +478,7 @@ class CameraEngine(
             val ranges = c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
             val range = ranges.firstOrNull { it.lower == rate && it.upper == rate } ?: ranges.filter { rate in it }.minByOrNull { it.upper - it.lower } ?: Range(rate, rate)
             val bitrate = video.bitrateRange.clamp(((if (size == uhd) 60_000_000 else 20_000_000) * (if (rate >= 60) 1.6 else 1.0)).toInt())
-            val attempts = listOf(tenBit to true, tenBit to false, false to true, false to false).distinct()
+            val attempts = if (tenBit) listOf(true, false) else listOf(false)
             closeSession()
             closeReaders()
             attemptVideo(d, c, map, info.name, attempts, 0, files, c.orientation(captureOrientationDeg), videoIndex, size, rate, range, bitrate, l, onStarted, onError)
@@ -796,7 +803,9 @@ class CameraEngine(
             b.set(CaptureRequest.CONTROL_AF_MODE, continuous)
         }
         aeRegions?.let { b.set(CaptureRequest.CONTROL_AE_REGIONS, it) }
-        b.set(CaptureRequest.CONTROL_AE_LOCK, aeLocked)
+        val sweep = video && settings.lockExposureOnSweep
+        if (c.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) == true) b.set(CaptureRequest.CONTROL_AE_LOCK, aeLocked || sweep)
+        if (c.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true) b.set(CaptureRequest.CONTROL_AWB_LOCK, sweep)
     }
 
     private fun gate(
@@ -804,7 +813,7 @@ class CameraEngine(
         deadline: Long,
     ) {
         if (shot.assembly != Assembly.CheckingSharpness) return
-        if (shot.settings.blurGate && yuvReader != null && SystemClock.uptimeMillis() < deadline && !sharpNow()) {
+        if (shot.settings.blurGate && shot.angularVel >= 0.08f && yuvReader != null && SystemClock.uptimeMillis() < deadline && !sharpNow()) {
             handler.postDelayed({ gate(shot, deadline) }, shot, 15)
             return
         }
@@ -956,13 +965,15 @@ class CameraEngine(
         val result = parts.result ?: return
         val ts = parts.timestamp ?: return
         if (parts.raw is Slot.Waiting || parts.still is Slot.Waiting) return
+        if (parts.raw !is Slot.Ready && (!parts.keepStill || parts.still !is Slot.Ready)) return fail(shot, "The photo data was lost")
+        val index = shot.nextIndex()
         val blur = blurScoreAt(ts)
         retire(shot)
         workers.execute {
             try {
                 val physical = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) ?: parts.physicalId
                 val c = catalog.chars(physical) ?: catalog.chars(parts.cameraId) ?: error("Camera info is missing")
-                val record = writePhoto(shot, parts, result, c, blur)
+                val record = writePhoto(shot, index, parts, result, c, blur)
                 main.post { shot.onSaved(record) }
             } catch (e: Exception) {
                 shot.onError(e.message ?: "Could not save the photo")
@@ -990,14 +1001,15 @@ class CameraEngine(
         val last = (nextScore + sharpness.lastIndex) % sharpness.size
         if (sharpTimes[last] == 0L) return true
         var best = 0f
-        for (i in 0 until sharpness.size / 2) best = max(best, sharpness[(last + sharpness.size - i) % sharpness.size])
+        for (i in 0 until 6) best = max(best, sharpness[(last + sharpness.size - i) % sharpness.size])
         sharpness[last] >= best * 0.85f
     }
 
     private fun blurScoreAt(ts: Long): Float = synchronized(sharpness) {
-        val best = sharpness.max()
+        val nearby = sharpTimes.indices.filter { sharpTimes[it] != 0L && abs(sharpTimes[it] - ts) <= 200_000_000L }
+        val nearest = nearby.minByOrNull { abs(sharpTimes[it] - ts) } ?: return 0f
+        val best = nearby.maxOf { sharpness[it] }
         if (best <= 0f) return 0f
-        val nearest = sharpTimes.indices.minBy { abs(sharpTimes[it] - ts) }
         (1f - sharpness[nearest] / best).coerceIn(0f, 1f)
     }
 
@@ -1006,7 +1018,7 @@ class CameraEngine(
         c: CameraCharacteristics,
         map: StreamConfigurationMap,
         codecName: String,
-        attempts: List<Pair<Boolean, Boolean>>,
+        attempts: List<Boolean>,
         index: Int,
         files: SessionFiles,
         orientation: Int,
@@ -1022,7 +1034,7 @@ class CameraEngine(
         stream = Stream.Idle
         if (device !== d) return onError("The camera closed")
         val tex = texture ?: return onError("The camera closed")
-        val (tenBit, snap) =
+        val tenBit =
             attempts.getOrNull(index) ?: run {
                 onError("Could not start the video")
                 configureIfReady()
@@ -1052,7 +1064,7 @@ class CameraEngine(
                         setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
                     }
                 }
-            val output = VideoEncoder(codecName, format, file, orientation, encoderHandler, ::encoderFailure)
+            val output = VideoEncoder(codecName, format, file, framesFile, orientation, encoderHandler, ::encoderFailure)
             encoder = output
             Recording(
                 name, file, framesFile, previewFile, output, size.width, size.height, fps, if (tenBit) 10 else 8, range,
@@ -1076,15 +1088,12 @@ class CameraEngine(
                     c.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)?.getProfileCaptureRequestConstraints(DynamicRangeProfiles.HLG10)?.contains(
                         DynamicRangeProfiles.STANDARD,
                     ) == true
-            if (snap && standardOk && rec.previewPixels > 0) {
-                val jpegSizes = map.getOutputSizes(ImageFormat.JPEG).orEmpty().filter { it.width <= size.width && it.height <= size.height }
-                val jpeg = jpegSizes.filter { abs(it.width.toFloat() / it.height - size.width.toFloat() / size.height) < 0.02f }.maxByOrNull { it.width * it.height }
-                if (jpeg != null) rec.snapshot = reader(jpeg, ImageFormat.JPEG, 1, snapshotListener(rec), ioHandler)
-            }
-            listOfNotNull(
+            listOf(
                 OutputConfiguration(preview).apply { if (tenBit && !standardOk) dynamicRangeProfile = DynamicRangeProfiles.HLG10 },
-                OutputConfiguration(rec.encoder.input).apply { if (tenBit) dynamicRangeProfile = DynamicRangeProfiles.HLG10 },
-                rec.snapshot?.let { OutputConfiguration(it.surface) },
+                OutputConfiguration(rec.encoder.input).apply {
+                    timestampBase = OutputConfiguration.TIMESTAMP_BASE_SENSOR
+                    if (tenBit) dynamicRangeProfile = DynamicRangeProfiles.HLG10
+                },
             )
         } catch (_: Exception) {
             return retry()
@@ -1112,6 +1121,11 @@ class CameraEngine(
                 override fun onConfigureFailed(s: CameraCaptureSession) {
                     if (stream === starting) retry()
                 }
+
+                override fun onClosed(s: CameraCaptureSession) {
+                    val draining = stream as? Stream.Draining ?: return
+                    if (draining.closing === s) drain(draining)
+                }
             }
         val config = SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outputs, cameraExecutor, callback)
         if (!runCatching { d.isSessionConfigurationSupported(config) }.getOrDefault(true)) return retry()
@@ -1132,58 +1146,41 @@ class CameraEngine(
         }
     }
 
-    private fun snapshotListener(rec: Recording) = ImageReader.OnImageAvailableListener { reader ->
-        val image = runCatching { reader.acquireNextImage() }.getOrNull() ?: return@OnImageAvailableListener
-        val bytes = image.use {
-            val src = it.planes[0].buffer
-            ByteArray(src.remaining()).also { b -> src.get(b) }
-        }
-        runCatching { writeWebp(bytes, rec.previewPixels, rec.previewFile) }
-    }
-
-    private fun snapshot(rec: Recording) {
-        val reader = rec.snapshot ?: return
-        val d = device ?: return
-        val s = session ?: return
-        val c = catalog.chars(d.id) ?: return
-        val b = runCatching { d.createCaptureRequest(CameraDevice.TEMPLATE_VIDEO_SNAPSHOT) }.getOrNull() ?: return
-        previewSurface?.let(b::addTarget)
-        b.addTarget(rec.encoder.input)
-        b.addTarget(reader.surface)
-        applyCommon(b, c, true)
-        b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, rec.fpsRange)
-        b.set(CaptureRequest.JPEG_ORIENTATION, rec.orientation)
-        b.set(CaptureRequest.JPEG_QUALITY, 90.toByte())
-        runCatching { s.capture(b.build(), videoCallback, handler) }
-    }
-
     private fun beginStop(rec: Recording, cancel: Boolean): Stream.Draining {
         handler.removeCallbacks(tick)
-        runCatching { session?.stopRepeating() }
-        closeSession()
-        val draining = Stream.Draining(rec, cancel)
+        val current = checkNotNull(session)
+        val draining = Stream.Draining(rec, cancel, current)
         stream = draining
-        rec.encoder.drain { ok ->
-            ioHandler.post {
-                rec.snapshot?.close()
-                val saved = runCatching { rec.frames.close() }.isSuccess
-                handler.post { completeStop(rec, ok && saved) }
-            }
-        }
+        handler.postDelayed({ drain(draining) }, draining, 3000)
+        runCatching { current.stopRepeating() }
+        runCatching { current.close() }
         return draining
     }
 
-    private fun completeStop(rec: Recording, ok: Boolean) {
+    private fun drain(draining: Stream.Draining) {
+        if (stream !== draining || draining.closing == null) return
+        draining.closing = null
+        handler.removeCallbacksAndMessages(draining)
+        val rec = draining.rec
+        rec.encoder.drain { frames ->
+            ioHandler.post {
+                if (frames != null && !draining.cancel) writeVideoPreview(rec.file, rec.previewPixels, rec.previewFile)
+                handler.post { completeStop(rec, frames) }
+            }
+        }
+    }
+
+    private fun completeStop(rec: Recording, frames: VideoFrames?) {
         val draining = stream as? Stream.Draining ?: return
         if (draining.rec !== rec) return
         stream = Stream.Idle
         liveBytesFlow.value = 0L
         val record =
-            if (ok && !draining.cancel && rec.frameCount > 0) {
+            if (frames != null && !draining.cancel) {
                 VideoRecord(
                     id = rec.name,
-                    startNs = rec.startNs,
-                    endNs = rec.endNs,
+                    startNs = frames.startNs,
+                    endNs = frames.endNs,
                     cameraId = rec.cameraId,
                     physicalId = rec.physicalId,
                     videoPath = rec.file.path,
@@ -1194,8 +1191,8 @@ class CameraEngine(
                     fps = rec.fps,
                     bitDepth = rec.bitDepth,
                     orientationDeg = rec.orientation,
-                    bytes = rec.file.length() + rec.framesFile.length(),
-                    frameCount = rec.frameCount,
+                    bytes = rec.file.length() + rec.framesFile.length() + rec.previewFile.length(),
+                    frameCount = frames.count,
                 )
             } else {
                 rec.file.delete()

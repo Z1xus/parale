@@ -57,6 +57,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import us.z1x.parale.R
 import us.z1x.parale.core.ExportProgress
+import us.z1x.parale.core.FinishProgress
 import us.z1x.parale.core.SessionSummary
 import us.z1x.parale.ui.theme.*
 
@@ -67,6 +68,7 @@ private val hour = DateTimeFormatter.ofPattern("HH:mm")
 fun HomeScreen(
     sessions: List<SessionSummary>,
     export: ExportProgress,
+    recovery: FinishProgress?,
     onOpenSettings: () -> Unit,
     onPreWarmCapture: () -> Unit,
     onOpenCapture: () -> Unit,
@@ -89,6 +91,16 @@ fun HomeScreen(
             AnimatedVisibility(export != ExportProgress.Idle) {
                 ExportBanner(export)
             }
+            if (recovery != null) {
+                GlassCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
+                    Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(recovery.detail, color = colors.muted, fontFamily = ParaleMono, fontSize = 12.sp)
+                        Box(Modifier.fillMaxWidth().height(3.dp).clip(CircleShape).background(colors.track)) {
+                            Box(Modifier.fillMaxWidth(recovery.fraction).fillMaxHeight().background(colors.accent))
+                        }
+                    }
+                }
+            }
             if (sessions.isEmpty()) {
                 Box(Modifier.weight(1f).fillMaxWidth().padding(bottom = 112.dp), contentAlignment = Alignment.Center) {
                     Text("No captures", color = colors.dim, style = MaterialTheme.typography.bodyLarge)
@@ -106,6 +118,7 @@ fun HomeScreen(
                             { onShare(session) },
                             { onDelete(session) },
                             { onRecover(session) },
+                            recovery == null,
                             Modifier.animateItem(),
                         )
                     }
@@ -127,7 +140,9 @@ private fun ExportBanner(export: ExportProgress) {
         ) {
             when {
                 export is ExportProgress.Failed -> StatusChip("Export failed", tone = ChipTone.Deny)
+
                 export is ExportProgress.Saved -> StatusChip(export.label.ifEmpty { "Saved" }, tone = ChipTone.Ok)
+
                 export is ExportProgress.Writing -> {
                     Icon(painterResource(R.drawable.ic_download), null, Modifier.size(20.dp), tint = colors.accent)
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -154,6 +169,7 @@ private fun SessionCard(
     onShare: () -> Unit,
     onDelete: () -> Unit,
     onRecover: () -> Unit,
+    canRecover: Boolean,
     modifier: Modifier,
 ) {
     val colors = LocalParaleColors.current
@@ -187,7 +203,7 @@ private fun SessionCard(
                     }
                 }
                 if (session.incomplete) {
-                    GlassPillButton("Recover", onRecover, style = PillStyle.Tonal, iconRes = R.drawable.ic_recover, compact = true)
+                    GlassPillButton("Recover", onRecover, style = PillStyle.Tonal, iconRes = R.drawable.ic_recover, enabled = canRecover, compact = true)
                 } else {
                     GlassIconButton(R.drawable.ic_download, "Save", onSave, compact = true)
                     GlassIconButton(R.drawable.ic_share, "Share", onShare, compact = true)
@@ -265,9 +281,12 @@ private fun CaptureOrb(
                 awaitEachGesture {
                     awaitFirstDown()
                     pressed = true
-                    onPreWarmCapture()
-                    val up = waitForUpOrCancellation()
-                    pressed = false
+                    val up = try {
+                        onPreWarmCapture()
+                        waitForUpOrCancellation()
+                    } finally {
+                        pressed = false
+                    }
                     if (up != null) {
                         haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
                         onOpenCapture()
