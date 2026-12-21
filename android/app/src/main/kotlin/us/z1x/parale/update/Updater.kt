@@ -15,7 +15,9 @@ import java.net.URL
 import java.security.MessageDigest
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,6 +27,7 @@ import us.z1x.parale.BuildConfig
 import us.z1x.parale.core.UpdateState
 
 private const val HOUR = 3_600_000L
+private const val FEEDBACK = 2_500L
 
 private class Release(
     val etag: String,
@@ -41,6 +44,8 @@ object Updater {
     val state: StateFlow<UpdateState> = mutable.asStateFlow()
 
     @Volatile private var visible = false
+
+    @Volatile private var feedback: Job? = null
 
     fun opened(context: Context, automatic: Boolean) {
         visible = true
@@ -62,8 +67,19 @@ object Updater {
             try {
                 install(app, File(app.cacheDir, "update.apk"))
             } catch (_: Exception) {
-                mutable.value = UpdateState.Failed
+                settle(UpdateState.Failed)
             }
+        }
+    }
+
+    private fun settle(result: UpdateState) {
+        mutable.value = result
+        if (result == UpdateState.UpToDate || result == UpdateState.Failed) {
+            feedback =
+                scope.launch {
+                    delay(FEEDBACK)
+                    mutable.compareAndSet(result, UpdateState.Idle)
+                }
         }
     }
 
@@ -77,16 +93,17 @@ object Updater {
         val current = mutable.value
         if (current == UpdateState.Checking || current == UpdateState.Downloading || current is UpdateState.Installing) return
         if (!mutable.compareAndSet(current, UpdateState.Checking)) return
+        feedback?.cancel()
         scope.launch {
             try {
                 if (asked) prefs(app).edit { remove("checked").remove("skip").remove("asked").remove("etag") }
                 val result = fetch(app, asked)
                 if (result != null) {
-                    mutable.value = if (!asked && result == UpdateState.UpToDate) UpdateState.Idle else result
+                    settle(if (!asked && result == UpdateState.UpToDate) UpdateState.Idle else result)
                     if (result == UpdateState.Staged && !visible) installStaged(app)
                 }
             } catch (_: Exception) {
-                mutable.value = if (asked) UpdateState.Failed else UpdateState.Idle
+                settle(if (asked) UpdateState.Failed else UpdateState.Idle)
             }
         }
     }
@@ -249,7 +266,7 @@ object Updater {
 
             else -> {
                 skip(context)
-                mutable.value = UpdateState.Failed
+                settle(UpdateState.Failed)
             }
         }
     }

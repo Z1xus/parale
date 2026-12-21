@@ -7,15 +7,13 @@ import android.graphics.Shader.TileMode
 import android.provider.Settings
 import android.view.WindowManager
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.SpringSpec
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -552,7 +550,8 @@ private fun Pressable(
             .clickable(source, null, enabled, role = Role.Button) {
                 haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
                 onClick()
-            }.padding(horizontal = padding),
+            }.animateContentSize()
+            .padding(horizontal = padding),
         horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,
         content = content,
@@ -568,16 +567,18 @@ fun GlassPillButton(
     modifier: Modifier = Modifier,
     style: PillStyle = PillStyle.Primary,
     iconRes: Int? = null,
+    iconTint: Color? = null,
     enabled: Boolean = true,
     compact: Boolean = false,
 ) {
     val c = LocalParaleColors.current
-    val (fill, pressed, ink) =
+    val (fill, pressed, target) =
         when (style) {
             PillStyle.Primary -> Triple(c.accent, c.accent, c.onAccent)
             PillStyle.Tonal -> Triple(c.glass.copy(alpha = 0.14f), c.glass.copy(alpha = 0.22f), c.text)
             PillStyle.Danger -> Triple(c.glass.copy(alpha = 0.10f), c.accent.copy(alpha = 0.14f), c.deny)
         }
+    val ink by animateColorAsState(target, tween(250))
     Pressable(
         onClick,
         fill,
@@ -587,13 +588,17 @@ fun GlassPillButton(
         glass = style != PillStyle.Primary,
         padding = if (compact) 16.dp else 24.dp,
     ) {
-        if (iconRes != null) Icon(painterResource(iconRes), null, Modifier.size(if (compact) 16.dp else 18.dp), tint = ink)
-        Text(
-            text,
-            color = ink,
-            maxLines = 1,
-            style = MaterialTheme.typography.labelLarge.copy(fontSize = if (compact) 14.sp else 15.sp),
-        )
+        Crossfade(text to iconRes, animationSpec = tween(250)) { (label, icon) ->
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (icon != null) Icon(painterResource(icon), null, Modifier.size(if (compact) 16.dp else 18.dp), tint = iconTint ?: ink)
+                Text(
+                    label,
+                    color = ink,
+                    maxLines = 1,
+                    style = MaterialTheme.typography.labelLarge.copy(fontSize = if (compact) 14.sp else 15.sp),
+                )
+            }
+        }
     }
 }
 
@@ -620,7 +625,6 @@ fun StatusChip(
     modifier: Modifier = Modifier,
     tone: ChipTone = ChipTone.Neutral,
     leadingDot: Boolean = false,
-    pulse: Boolean = false,
 ) {
     val c = LocalParaleColors.current
     val (fill, ink) =
@@ -635,24 +639,7 @@ fun StatusChip(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (leadingDot) {
-            val halo =
-                if (pulse) {
-                    rememberInfiniteTransition().animateFloat(
-                        0f,
-                        1f,
-                        infiniteRepeatable(tween(1600, easing = LinearOutSlowInEasing)),
-                    )
-                } else {
-                    null
-                }
-            Box(
-                Modifier.size(6.dp).drawBehind {
-                    halo?.value?.let { drawCircle(ink, size.minDimension / 2 * (1 + it * 1.4f), alpha = 0.45f * (1 - it)) }
-                    drawCircle(ink)
-                },
-            )
-        }
+        if (leadingDot) Box(Modifier.size(6.dp).background(ink, CircleShape))
         Text(text, color = ink, maxLines = 1, style = MaterialTheme.typography.labelSmall)
     }
 }
@@ -741,20 +728,17 @@ fun RowScope.ItemLabel(
     supportingMono: Boolean = false,
     bright: Boolean = true,
     headlineColor: Color? = null,
-    chip: (@Composable () -> Unit)? = null,
 ) {
     val c = LocalParaleColors.current
     Column(Modifier.weight(1f)) {
-        Row(Modifier.heightIn(min = 24.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+        Row(Modifier.heightIn(min = 24.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 headline,
-                Modifier.weight(1f, fill = false),
-                headlineColor ?: if (bright) c.text else c.muted,
+                color = headlineColor ?: if (bright) c.text else c.muted,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
             )
-            chip?.invoke()
         }
         Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
             for (item in supporting.filter { it.isNotEmpty() }) {

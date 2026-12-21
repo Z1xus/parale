@@ -1,0 +1,126 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-java@v6.0.1
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - uses: actions/cache@v6.1.0
+        id: zig-cache
+        with:
+          path: ~/.local/zig-0.16.0
+          key: zig-0.16.0-linux-x86_64
+
+      - name: Zig
+        run: |
+          if [[ "${{ steps.zig-cache.outputs.cache-hit }}" != true ]]; then
+            curl --retry 5 --retry-all-errors -fsSL -o "$RUNNER_TEMP/zig.tar.xz" \
+              https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz
+            echo "70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
+            mkdir -p ~/.local/zig-0.16.0
+            tar -xJf "$RUNNER_TEMP/zig.tar.xz" --strip-components=1 -C ~/.local/zig-0.16.0
+            rm -f "$RUNNER_TEMP/zig.tar.xz"
+          fi
+          echo "$HOME/.local/zig-0.16.0" >> "$GITHUB_PATH"
+
+      - uses: actions/cache@v6.1.0
+        id: sdk-cache
+        with:
+          path: |
+            ${{ env.ANDROID_HOME }}/platforms/android-37.0
+            ${{ env.ANDROID_HOME }}/build-tools/37.0.0
+            ${{ env.ANDROID_HOME }}/ndk/30.0.16248370
+            ${{ env.ANDROID_HOME }}/licenses
+          key: android-sdk-37.0-bt37.0.0-ndk30.0.16248370
+
+      - name: Android SDK
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [[ "${{ steps.sdk-cache.outputs.cache-hit }}" != true ]]; then
+            yes | "$sdkmanager" --licenses > /dev/null || true
+            "$sdkmanager" --install "platforms;android-37.0" "build-tools;37.0.0" "ndk;30.0.16248370"
+          fi
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > android/local.properties
+
+      - uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ hashFiles('android/gradle/libs.versions.toml', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-
+
+      - name: Build
+        env:
+          PARALE_VERSION: ${{ github.ref_name }}
+        run: |
+          export PARALE_VERSION="${PARALE_VERSION#v}"
+          cd android
+          ./gradlew :app:assembleRelease --no-daemon
+
+      - name: Sign
+        env:
+          KEYSTORE: ${{ secrets.KEYSTORE }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          test -n "$KEYSTORE"
+          test -n "$KEYSTORE_PASSWORD"
+          version="${GITHUB_REF_NAME#v}"
+          echo "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/keystore.jks"
+          mkdir -p dist
+          apk="dist/parale-${GITHUB_REF_NAME}.apk"
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" sign \
+            --ks "$RUNNER_TEMP/keystore.jks" \
+            --ks-pass env:KEYSTORE_PASSWORD \
+            --v4-signing-enabled false \
+            --out "$apk" \
+            android/app/build/outputs/apk/release/app-release.apk
+          rm -f "$RUNNER_TEMP/keystore.jks"
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs "$apk"
+          badging="$("$ANDROID_HOME/build-tools/37.0.0/aapt2" dump badging "$apk")"
+          grep -Fq "versionName='$version'" <<< "$badging"
+          (cd dist && sha256sum -- "parale-${GITHUB_REF_NAME}.apk" > SHA256SUMS)
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: dist/parale-*.apk
+
+      - name: Publish immutable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v heading="## $version" '$0 == heading { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md > notes.md
+          extra=()
+          [[ -z "$(tr -d '[:space:]' < notes.md)" ]] && extra+=(--generate-notes)
+          {
+            [[ -s notes.md ]] && echo
+            echo "Built from \`$GITHUB_SHA\` in $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "Verify with \`gh attestation verify parale-${GITHUB_REF_NAME}.apk -R $GITHUB_REPOSITORY\`"
+          } >> notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --draft --title "$GITHUB_REF_NAME" --notes-file notes.md "${extra[@]}"
+          gh release edit "$GITHUB_REF_NAME" --draft=false

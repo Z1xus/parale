@@ -152,23 +152,21 @@ fun SettingsScreen(
             SectionHeading("About")
             Toggle(0, 3, "Automatic updates", settings.autoUpdates) { v -> onChange { it.copy(autoUpdates = v) } }
             GroupedItem(1, 3) {
-                val status =
-                    when (update) {
-                        UpdateState.UpToDate -> "Up to date" to ChipTone.Ok
-                        UpdateState.Downloading, is UpdateState.Installing -> "Updating…" to ChipTone.Warn
-                        UpdateState.Failed -> "Check failed" to ChipTone.Deny
-                        else -> null
-                    }
-                ItemLabel(
-                    "Version",
-                    BuildConfig.VERSION_NAME,
-                    supportingMono = true,
-                    chip = status?.let { (text, tone) -> { StatusChip(text, tone = tone, leadingDot = true, pulse = update.updating) } },
-                )
+                ItemLabel("Version", BuildConfig.VERSION_NAME, supportingMono = true)
+                val ok = update == UpdateState.UpToDate
                 GlassPillButton(
-                    text = if (update == UpdateState.Checking) "Checking…" else "Check now",
+                    text =
+                        when {
+                            update == UpdateState.Checking -> "Checking…"
+                            update.updating -> "Updating…"
+                            ok -> "Up to date"
+                            update == UpdateState.Failed -> "Check failed"
+                            else -> "Check now"
+                        },
                     onClick = onCheckUpdates,
-                    style = PillStyle.Tonal,
+                    style = if (update == UpdateState.Failed) PillStyle.Danger else PillStyle.Tonal,
+                    iconRes = if (ok) R.drawable.ic_check else null,
+                    iconTint = if (ok) colors.ok else null,
                     enabled = update != UpdateState.Checking && !update.updating,
                     compact = true,
                 )

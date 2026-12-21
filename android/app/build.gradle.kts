@@ -28,7 +28,7 @@ android {
         minSdk = 33
         targetSdk = 37
         versionCode = commits.get().trim().toIntOrNull() ?: 1
-        versionName = "0.1.$versionCode"
+        versionName = System.getenv("PARALE_VERSION")?.takeIf { it.isNotBlank() } ?: "0.1.$versionCode"
         buildConfigField("String", "GITHUB_REPO", "\"z1xus/parale\"")
         Regex("""\.(\w+) = "(#\p{XDigit}{6})"""").findAll(rootProject.file("../palette.zon").readText()).forEach {
             resValue("color", "palette_${it.groupValues[1]}", it.groupValues[2])
