@@ -1,6 +1,8 @@
 package us.z1x.parale.core
 
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 class SessionFiles(val root: File, val id: String) {
     val dir = File(root, "work_$id")
@@ -10,6 +12,8 @@ class SessionFiles(val root: File, val id: String) {
     val state = File(dir, "state.json")
     val imu = File(dir, "imu.bin")
     val env = File(dir, "env.bin")
+    val tracks = File(dir, "tracks.bin")
+    val calibration = File(dir, "calibration.json")
     val planes = File(dir, "depth/planes.json")
 
     fun raw(name: String) = File(dir, "raw/$name.dng")
@@ -23,3 +27,15 @@ class SessionFiles(val root: File, val id: String) {
 }
 
 const val FRAME_BYTES = 3 * Long.SIZE_BYTES + Float.SIZE_BYTES + Int.SIZE_BYTES
+
+internal fun writeAtomic(
+    file: File,
+    text: String,
+) {
+    val tmp = File(file.path + ".tmp")
+    tmp.outputStream().use {
+        it.write(text.toByteArray())
+        it.fd.sync()
+    }
+    Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+}

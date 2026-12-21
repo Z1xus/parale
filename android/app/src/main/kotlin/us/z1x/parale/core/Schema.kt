@@ -36,6 +36,8 @@ data class SettingsState(
     val recordSpectral: Boolean = true,
     val blurGate: Boolean = true,
     val arCoreEnabled: Boolean = true,
+    val markerSizeMm: Float = 0f,
+    val compactShare: Boolean = false,
     val exportTreeUri: String = "",
     val autoSaveOnFinish: Boolean = false,
     val keepLocalAfterExport: Boolean = true,
@@ -63,6 +65,8 @@ data class CameraSpec(
     val supportsRaw: Boolean,
     val supports10Bit: Boolean,
     val timestampSource: String,
+    val intrinsicsSource: String,
+    val poseReference: Int?,
 )
 
 data class ShotRecord(
@@ -104,6 +108,7 @@ data class VideoRecord(
     val orientationDeg: Int?,
     val bytes: Long,
     val frameCount: Int,
+    val unmatchedFrames: Int?,
 )
 
 data class DepthRecord(
@@ -116,6 +121,10 @@ data class DepthRecord(
     val intrinsics4: FloatArray,
     val pose7: FloatArray,
     val bytes: Long,
+    val colorPath: String? = null,
+    val frameTimestampNs: Long = timestampNs,
+    val passId: Int = 0,
+    val cameraTimestampNs: Long = 0L,
 )
 
 data class SegmentRecord(
@@ -205,6 +214,7 @@ data class CaptureHudState(
     val deviceOrientationDeg: Int = 0,
     val orientationLocked: Boolean = false,
     val blurWarning: Boolean = false,
+    val guidance: String? = null,
     val aeAfLocked: Boolean = false,
     val arCoreAvailable: Boolean = false,
     val depthTrackingOk: Boolean = false,

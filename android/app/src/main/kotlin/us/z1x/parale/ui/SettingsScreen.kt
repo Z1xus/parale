@@ -1,12 +1,15 @@
 package us.z1x.parale.ui
 
 import android.content.Intent
+import android.net.Uri
 import android.provider.DocumentsContract
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -16,18 +19,30 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
@@ -40,7 +55,16 @@ import us.z1x.parale.core.SettingsState
 import us.z1x.parale.core.UpdateState
 import us.z1x.parale.core.VideoFps
 import us.z1x.parale.core.VideoResolution
-import us.z1x.parale.ui.theme.*
+import us.z1x.parale.ui.theme.GlassIconButton
+import us.z1x.parale.ui.theme.GlassPillButton
+import us.z1x.parale.ui.theme.GroupedItem
+import us.z1x.parale.ui.theme.ItemLabel
+import us.z1x.parale.ui.theme.LocalParaleColors
+import us.z1x.parale.ui.theme.ParaleMono
+import us.z1x.parale.ui.theme.PillStyle
+import us.z1x.parale.ui.theme.SectionHeading
+import us.z1x.parale.ui.theme.SegmentedControl
+import us.z1x.parale.ui.theme.SwitchItem
 
 @Composable
 fun SettingsScreen(
@@ -49,6 +73,9 @@ fun SettingsScreen(
     hasRearSpectral: Boolean,
     arCoreAvailable: Boolean,
     update: UpdateState,
+    calibration: List<String>,
+    onImportCalibration: (Uri) -> Unit,
+    onClearCalibration: () -> Unit,
     onCheckUpdates: () -> Unit,
     onBack: () -> Unit,
 ) {
@@ -71,6 +98,10 @@ fun SettingsScreen(
                     Toast.makeText(context, "Cannot use this folder", Toast.LENGTH_SHORT).show()
                 }
             }
+        }
+    val profile =
+        rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) onImportCalibration(uri)
         }
     val spectral = if (hasRearSpectral) 1 else 0
     val sensors = 4 + spectral + if (arCoreAvailable) 1 else 0
@@ -136,14 +167,37 @@ fun SettingsScreen(
                 Toggle(4 + spectral, sensors, "ARCore depth", settings.arCoreEnabled) { v -> onChange { it.copy(arCoreEnabled = v) } }
             }
 
+            SectionHeading("Calibration")
+            GroupedItem(
+                0,
+                2,
+                onClick = { profile.launch(arrayOf("application/json")) },
+                onLongClick = if (calibration.isNotEmpty()) onClearCalibration else null,
+            ) {
+                val multiple = calibration.size > 1
+                val label = if (multiple) "Lens profiles" else "Lens profile"
+                val detail = if (multiple) "${calibration.size} imported" else calibration.firstOrNull() ?: "Built-in"
+                ItemLabel(label, detail, supportingMono = true)
+                if (calibration.isNotEmpty()) {
+                    val remove = if (multiple) "Remove all profiles" else "Remove profile"
+                    GlassIconButton(R.drawable.ic_close, remove, onClearCalibration, compact = true)
+                }
+                Icon(painterResource(R.drawable.ic_chevron), null, Modifier.size(20.dp), tint = colors.dim)
+            }
+            GroupedItem(1, 2) {
+                ItemLabel("Scale marker", "ArUco 4x4 side")
+                MillimeterField(settings.markerSizeMm) { v -> onChange { it.copy(markerSizeMm = v) } }
+            }
+
             SectionHeading("Archive")
-            GroupedItem(0, 3, onClick = { picker.launch(null) }, onLongClick = if (custom) resetFolder else null) {
+            GroupedItem(0, 4, onClick = { picker.launch(null) }, onLongClick = if (custom) resetFolder else null) {
                 ItemLabel("Save to", folder, supportingMono = true)
                 if (custom) GlassIconButton(R.drawable.ic_close, "Reset folder", resetFolder, compact = true)
                 Icon(painterResource(R.drawable.ic_chevron), null, Modifier.size(20.dp), tint = colors.dim)
             }
-            Toggle(1, 3, "Auto-save after finish", settings.autoSaveOnFinish) { v -> onChange { it.copy(autoSaveOnFinish = v) } }
-            Toggle(2, 3, "Keep copy on phone", settings.keepLocalAfterExport) { v -> onChange { it.copy(keepLocalAfterExport = v) } }
+            Toggle(1, 4, "Auto-save after finish", settings.autoSaveOnFinish) { v -> onChange { it.copy(autoSaveOnFinish = v) } }
+            Toggle(2, 4, "Keep copy on phone", settings.keepLocalAfterExport) { v -> onChange { it.copy(keepLocalAfterExport = v) } }
+            Toggle(3, 4, "Compact sharing", settings.compactShare, "Share a smaller copy") { v -> onChange { it.copy(compactShare = v) } }
 
             SectionHeading("Appearance")
             Toggle(0, 2, "Material You", settings.dynamicTheme) { v -> onChange { it.copy(dynamicTheme = v) } }
@@ -192,6 +246,43 @@ private fun Toggle(
     SwitchItem(index, count, checked, onCheckedChange) {
         if (hint != null) ItemLabel(label, hint) else ItemLabel(label)
     }
+}
+
+@Composable
+private fun MillimeterField(
+    value: Float,
+    onValue: (Float) -> Unit,
+) {
+    val c = LocalParaleColors.current
+    val style = MaterialTheme.typography.bodyLarge.copy(fontFamily = ParaleMono)
+    var text by remember { mutableStateOf(if (value > 0f) value.toString().removeSuffix(".0") else "") }
+    BasicTextField(
+        text,
+        { input ->
+            val s = input.replace(',', '.')
+            if (s.length <= 5 && s.count { it == '.' } <= 1 && s.all { it.isDigit() || it == '.' }) {
+                text = input
+                onValue(s.toFloatOrNull() ?: 0f)
+            }
+        },
+        textStyle = style.copy(color = c.text, textAlign = TextAlign.End),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Done),
+        singleLine = true,
+        cursorBrush = SolidColor(c.accent),
+        decorationBox = { field ->
+            Row(
+                Modifier.background(c.tile2, CircleShape).padding(horizontal = 14.dp, vertical = 9.dp),
+                Arrangement.spacedBy(6.dp),
+                Alignment.CenterVertically,
+            ) {
+                Box(Modifier.width(52.dp), Alignment.CenterEnd) {
+                    if (text.isEmpty()) Text("0", color = c.dim, style = style)
+                    field()
+                }
+                Text("mm", color = c.dim, style = style)
+            }
+        },
+    )
 }
 
 @Composable

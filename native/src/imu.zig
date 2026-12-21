@@ -111,6 +111,7 @@ pub const Session = struct {
         }
         s.accel_v = v;
         s.last_accel_t = t;
+        s.onEnv(t, 3, v);
     }
 
     fn onGyro(s: *Session, t: i64, w: [3]f32) void {

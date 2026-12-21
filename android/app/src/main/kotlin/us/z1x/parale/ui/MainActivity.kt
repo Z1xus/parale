@@ -168,6 +168,9 @@ class MainActivity : ComponentActivity() {
                                     hasRearSpectral,
                                     arCoreAvailable,
                                     update,
+                                    calibrationLabels,
+                                    onImportCalibration = ::importCalibration,
+                                    onClearCalibration = ::clearCalibration,
                                     onCheckUpdates = { Updater.now(this@MainActivity) },
                                     onBack = { page = Screen.Home },
                                 )

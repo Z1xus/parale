@@ -26,6 +26,7 @@ android {
     defaultConfig {
         applicationId = "us.z1x.parale"
         minSdk = 33
+        ndk.abiFilters += listOf("arm64-v8a", "x86_64")
         targetSdk = 37
         versionCode = commits.get().trim().toIntOrNull() ?: 1
         versionName = System.getenv("PARALE_VERSION")?.takeIf { it.isNotBlank() } ?: "0.1.$versionCode"
@@ -57,6 +58,7 @@ android {
     }
 
     sourceSets.getByName("main").jniLibs.directories.add("../../zig-out/android")
+    packaging.jniLibs.useLegacyPackaging = true
 
     buildFeatures {
         compose = true
@@ -79,4 +81,5 @@ dependencies {
     implementation(libs.activity.compose)
     implementation(libs.coroutines.android)
     implementation(libs.arcore)
+    implementation(libs.opencv)
 }

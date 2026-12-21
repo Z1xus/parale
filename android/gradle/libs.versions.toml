@@ -5,6 +5,7 @@ compose-bom = "2026.09.00"
 activity = "1.13.0"
 coroutines = "1.11.0"
 arcore = "1.58.0"
+opencv = "4.12.0"
 
 [libraries]
 compose-bom = { module = "androidx.compose:compose-bom", version.ref = "compose-bom" }
@@ -12,6 +13,7 @@ compose-material3 = { module = "androidx.compose.material3:material3" }
 activity-compose = { module = "androidx.activity:activity-compose", version.ref = "activity" }
 coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
 arcore = { module = "com.google.ar:core", version.ref = "arcore" }
+opencv = { module = "org.opencv:opencv", version.ref = "opencv" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

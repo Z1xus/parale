@@ -42,6 +42,8 @@ private fun SharedPreferences.read(): SettingsState {
         recordSpectral = getBoolean("recordSpectral", d.recordSpectral),
         blurGate = getBoolean("blurGate", d.blurGate),
         arCoreEnabled = getBoolean("arCoreEnabled", d.arCoreEnabled),
+        markerSizeMm = getFloat("markerSizeMm", d.markerSizeMm),
+        compactShare = getBoolean("compactShare", d.compactShare),
         exportTreeUri = getString("exportTreeUri", d.exportTreeUri) ?: d.exportTreeUri,
         autoSaveOnFinish = getBoolean("autoSaveOnFinish", d.autoSaveOnFinish),
         keepLocalAfterExport = getBoolean("keepLocalAfterExport", d.keepLocalAfterExport),
@@ -67,6 +69,8 @@ private fun SharedPreferences.write(s: SettingsState) = edit {
     putBoolean("recordSpectral", s.recordSpectral)
     putBoolean("blurGate", s.blurGate)
     putBoolean("arCoreEnabled", s.arCoreEnabled)
+    putFloat("markerSizeMm", s.markerSizeMm)
+    putBoolean("compactShare", s.compactShare)
     putString("exportTreeUri", s.exportTreeUri)
     putBoolean("autoSaveOnFinish", s.autoSaveOnFinish)
     putBoolean("keepLocalAfterExport", s.keepLocalAfterExport)

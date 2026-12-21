@@ -1,12 +1,16 @@
 package us.z1x.parale.capture
 
 import android.content.Context
+import android.graphics.ImageFormat
+import android.graphics.Rect
+import android.graphics.YuvImage
 import android.media.Image
 import android.opengl.GLES11Ext
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.os.Handler
 import android.os.Looper
+import com.google.ar.core.Anchor
 import com.google.ar.core.ArCoreApk
 import com.google.ar.core.Config
 import com.google.ar.core.Coordinates2d
@@ -32,12 +36,14 @@ import org.json.JSONObject
 import us.z1x.parale.bridge.NativeBridge
 import us.z1x.parale.core.DepthRecord
 import us.z1x.parale.core.SessionFiles
+import us.z1x.parale.core.writeAtomic
 
 class DepthEngine(
     private val context: Context,
 ) {
     private val tracking = MutableStateFlow(false)
     private val io = Executors.newSingleThreadExecutor { Thread(it, "parale-depth-io") }
+    private var nv21 = ByteArray(0)
     private val main = Handler(Looper.getMainLooper())
     private sealed interface State {
         data object Idle : State
@@ -121,38 +127,39 @@ class DepthEngine(
     private fun exportPlanes(renderer: Renderer): Int {
         val s = renderer.session
         try {
+            io.submit(Runnable {}).get()
             val planes =
                 runCatching {
                     s.getAllTrackables(Plane::class.java).filter { it.trackingState != TrackingState.STOPPED && it.subsumedBy == null }
                 }.getOrDefault(emptyList())
             if (planes.isNotEmpty()) {
-                val json =
-                    JSONArray().apply {
-                        planes.forEachIndexed { i, p ->
-                            put(
-                                JSONObject()
-                                    .put("id", i)
-                                    .put("type", p.type.name)
-                                    .put("tracking", p.trackingState.name)
-                                    .put("centerPose", JSONArray(pose7(p.centerPose).toList()))
-                                    .put("extentX", p.extentX.toDouble())
-                                    .put("extentZ", p.extentZ.toDouble())
-                                    .put("polygonXZ", JSONArray(floats(p.polygon).toList())),
-                            )
-                        }
-                    }
-                renderer.files.planes.writeText(JSONObject().put("planes", json).toString())
+                val file = renderer.files.planes
+                val json = if (file.isFile) JSONObject(file.readText()).getJSONArray("planes") else JSONArray()
+                planes.forEachIndexed { i, p ->
+                    json.put(
+                        JSONObject()
+                            .put("pass_id", renderer.passId)
+                            .put("id", i)
+                            .put("type", p.type.name)
+                            .put("tracking", p.trackingState.name)
+                            .put("centerPose", JSONArray(renderer.localPose(p.centerPose).toList()))
+                            .put("extentX", p.extentX.toDouble())
+                            .put("extentZ", p.extentZ.toDouble())
+                            .put("polygonXZ", JSONArray(floats(p.polygon).toList())),
+                    )
+                }
+                writeAtomic(file, JSONObject().put("planes", json).toString())
             }
         } catch (e: Exception) {
             renderer.onError(e.message ?: "Could not save depth planes")
         } finally {
             runCatching { s.pause() }
             runCatching { s.close() }
-            io.submit(Runnable {}).get()
+            nv21 = ByteArray(0)
             tracking.value = false
             state = State.Idle
         }
-        return renderer.nextIndex
+        return maxOf(renderer.nextIndex, renderer.passId + 1)
     }
 
     fun shutdown() {
@@ -162,29 +169,60 @@ class DepthEngine(
 
     private fun save(
         renderer: Renderer,
-        index: Int,
-        timestampNs: Long,
-        width: Int,
-        height: Int,
+        record: DepthRecord,
         depth: ByteArray,
         conf: ByteArray,
-        intrinsics4: FloatArray,
-        pose7: FloatArray,
+        image: Image?,
     ) {
-        val name = "d%04d".format(Locale.US, index)
-        val depthFile = renderer.files.depth(name)
-        val confFile = renderer.files.confidence(name)
+        val depthFile = File(record.depthPath)
+        val confFile = File(record.confPath)
+        val color = image?.let { jpeg(it, File(depthFile.parentFile, "${record.id}.jpg")) }
         val depthBytes = gzip(depth, depthFile)
         val confBytes = if (depthBytes >= 0) gzip(conf, confFile) else -1L
         if (depthBytes < 0 || confBytes < 0) {
             depthFile.delete()
             confFile.delete()
+            color?.delete()
             renderer.onError("Could not save depth frame")
             return
         }
-        val total = depthBytes + confBytes
-        val record = DepthRecord(name, timestampNs, depthFile.path, confFile.path, width, height, intrinsics4, pose7, total)
-        renderer.onDepthSaved(record)
+        val total = depthBytes + confBytes + (color?.length() ?: 0L)
+        renderer.onDepthSaved(record.copy(bytes = total, colorPath = color?.path))
+    }
+
+    private fun jpeg(image: Image, file: File): File? = try {
+        val yuv = image.use { copyColor(it) }
+        val bounds = Rect(0, 0, yuv.width, yuv.height)
+        check(file.outputStream().use { yuv.compressToJpeg(bounds, 90, it) })
+        file
+    } catch (_: Exception) {
+        file.delete()
+        null
+    }
+
+    private fun copyColor(image: Image): YuvImage {
+        val w = image.width
+        val h = image.height
+        if (nv21.size != w * h * 3 / 2) nv21 = ByteArray(w * h * 3 / 2)
+        image.planes.forEachIndexed { i, plane ->
+            val src = plane.buffer
+            val start = src.position()
+            val rowStride = plane.rowStride
+            if (i == 0) {
+                for (y in 0 until h) {
+                    src.position(start + y * rowStride)
+                    src.get(nv21, y * w, w)
+                }
+            } else {
+                val stride = plane.pixelStride
+                for (y in 0 until h / 2) {
+                    val row = start + y * rowStride
+                    val dst = w * h + y * w + (2 - i)
+                    for (x in 0 until w / 2) nv21[dst + 2 * x] = src.get(row + stride * x)
+                }
+            }
+        }
+        return YuvImage(nv21, ImageFormat.NV21, w, h, null)
     }
 
     private fun gzip(
@@ -228,6 +266,11 @@ class DepthEngine(
         val onDepthSaved: (DepthRecord) -> Unit,
         val onError: (String) -> Unit,
     ) : GLSurfaceView.Renderer {
+        val passId = nextIndex
+        private var origin: Anchor? = null
+
+        @Volatile private var saving = false
+
         private val quad = direct(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f))
         private val uv = direct(FloatArray(8))
         private var program = 0
@@ -237,6 +280,8 @@ class DepthEngine(
         private var lastImageNs = 0L
         private var width = 0
         private var height = 0
+
+        fun localPose(pose: Pose) = pose7(origin?.pose?.inverse()?.compose(pose) ?: pose)
 
         override fun onSurfaceCreated(
             gl: GL10?,
@@ -302,14 +347,17 @@ class DepthEngine(
             GLES30.glEnableVertexAttribArray(1)
             GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
             val camera = frame.camera
-            val ok = camera.trackingState == TrackingState.TRACKING
+            val ok = camera.trackingState == TrackingState.TRACKING && (origin == null || origin?.trackingState == TrackingState.TRACKING)
             tracking.value = ok
-            if (!ok || frame.timestamp - lastDepthNs < 333_000_000L) return
+            if (!ok || saving || frame.timestamp - lastDepthNs < 333_000_000L) return
             val depthImage = runCatching { frame.acquireRawDepthImage16Bits() }.getOrNull() ?: return
             try {
                 val confImage = runCatching { frame.acquireRawDepthConfidenceImage() }.getOrNull() ?: return
                 try {
                     if (depthImage.timestamp <= lastImageNs) return
+                    if (nextIndex == passId) {
+                        origin = runCatching { s.createAnchor(Pose.makeTranslation(camera.pose.translation)) }.getOrNull()
+                    }
                     lastImageNs = depthImage.timestamp
                     lastDepthNs = frame.timestamp
                     val w = depthImage.width
@@ -324,9 +372,20 @@ class DepthEngine(
                     val f = k.focalLength
                     val c = k.principalPoint
                     val intrinsics = floatArrayOf(f[0] * sx, f[1] * sy, c[0] * sx, c[1] * sy)
-                    val pose = pose7(camera.pose)
-                    val index = nextIndex++
-                    io.execute { save(this, index, ts, w, h, depth, conf, intrinsics, pose) }
+                    val name = "d%04d".format(Locale.US, nextIndex++)
+                    val record = DepthRecord(
+                        name, ts, files.depth(name).path, files.confidence(name).path, w, h, intrinsics, localPose(camera.pose), 0L,
+                        frameTimestampNs = frame.timestamp, passId = passId, cameraTimestampNs = frame.androidCameraTimestamp,
+                    )
+                    val color = runCatching { frame.acquireCameraImage() }.getOrNull()
+                    saving = true
+                    io.execute {
+                        try {
+                            save(this, record, depth, conf, color)
+                        } finally {
+                            saving = false
+                        }
+                    }
                 } finally {
                     confImage.close()
                 }

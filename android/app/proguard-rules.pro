@@ -1,3 +1,4 @@
 -keep class us.z1x.parale.bridge.NativeBridge { native <methods>; }
+-keep class org.opencv.core.CvException { <init>(java.lang.String); }
 -keep interface us.z1x.parale.bridge.ZipProgressCallback { *; }
 -keepclassmembers class * implements us.z1x.parale.bridge.ZipProgressCallback { void onProgress(int, int, long, long); }

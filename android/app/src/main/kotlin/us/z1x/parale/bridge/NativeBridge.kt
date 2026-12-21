@@ -45,6 +45,12 @@ object NativeBridge {
 
     external fun scoreSharpnessLuma(yPlane: ByteBuffer, width: Int, height: Int, rowStride: Int): Float
 
+    external fun createTracker(): Long
+
+    external fun freeTracker(handle: Long)
+
+    external fun track(handle: Long, y: ByteBuffer, width: Int, height: Int, stride: Int, reset: Boolean, out: FloatArray): Int
+
     external fun packStoreZip(entries: Array<String>, srcPaths: Array<String>, outZipPath: String, progressCallback: ZipProgressCallback?): Long
 
     external fun compressFileGzip(srcPath: String, dstPath: String): Long

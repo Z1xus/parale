@@ -158,6 +158,8 @@ internal class VideoFrames(file: File) {
     private val samples = ArrayDeque<Long>()
     var count = 0
         private set
+    var unmatched = 0
+        private set
     var startNs = 0L
         private set
     var endNs = 0L
@@ -185,6 +187,7 @@ internal class VideoFrames(file: File) {
             val row = if (captures.isNotEmpty() && captures.first().getLong(0) <= ts + TIMESTAMP_TOLERANCE_NS) {
                 captures.removeFirst()
             } else {
+                unmatched++
                 entry(ts, 0, 0, 0f, 0)
             }
             samples.removeFirst()

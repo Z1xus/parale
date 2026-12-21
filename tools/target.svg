@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="210mm" height="297mm" viewBox="0 0 210 297" font-family="Helvetica, Arial, sans-serif" fill="#000">
+  <rect width="210" height="297" fill="#fff"/>
+  <text x="105" y="28" font-size="6" font-weight="bold" text-anchor="middle">Parale scale target</text>
+  <text x="105" y="36" font-size="3.6" text-anchor="middle" fill="#555">Print on A4 at 100% (actual size, no fit to page)</text>
+  <rect x="70" y="55" width="70" height="70" fill="none" stroke="#bbb" stroke-width="0.25" stroke-dasharray="2 2"/>
+  <svg x="85" y="70" width="40" height="40" viewBox="0 0 6 6" shape-rendering="crispEdges">
+    <rect width="6" height="6"/>
+    <path fill="#fff" d="M1 1h1v1H1zM3 1h2v1H3zM2 2h1v1H2zM4 2h1v1H4zM3 3h2v1H3zM3 4h1v1H3z"/>
+  </svg>
+  <text x="105" y="133" font-size="3.6" text-anchor="middle">ArUco DICT_4X4_50 · id 0 · outer black square 40 mm</text>
+  <text x="105" y="139" font-size="3" text-anchor="middle" fill="#555">Keep the white border. Mount flat.</text>
+  <g stroke="#000" stroke-width="0.3" stroke-linecap="butt">
+    <path d="M55 245H155M55 245V145"/>
+    <path d="M55 245v5M65 245v3M75 245v3M85 245v3M95 245v3M105 245v5M115 245v3M125 245v3M135 245v3M145 245v3M155 245v5"/>
+    <path d="M55 245h-5M55 235h-3M55 225h-3M55 215h-3M55 205h-3M55 195h-5M55 185h-3M55 175h-3M55 165h-3M55 155h-3M55 145h-5"/>
+  </g>
+  <text x="105" y="256" font-size="3.6" text-anchor="middle">100 mm</text>
+  <text x="44" y="195" font-size="3.6" text-anchor="middle" transform="rotate(-90 44 195)">100 mm</text>
+  <text x="105" y="270" font-size="3.6" text-anchor="middle">Check both scale bars. If they are not 100 mm, fix the print scale.</text>
+  <text x="105" y="276" font-size="3.6" text-anchor="middle">Measure the black square and enter it in Settings, Scale marker.</text>
+</svg>

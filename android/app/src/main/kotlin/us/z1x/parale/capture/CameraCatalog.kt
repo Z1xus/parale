@@ -76,8 +76,9 @@ internal class CameraCatalog(private val manager: CameraManager) {
         val active = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
         val w = active?.width() ?: 0
         val h = active?.height() ?: 0
+        val reported = c.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION)?.takeIf { it.size >= 5 && it[0] > 0f && it[1] > 0f }
         val intrinsics =
-            c.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION)?.takeIf { it.size >= 5 && it[0] > 0f }?.copyOf(5)
+            reported?.copyOf(5)
                 ?: floatArrayOf(
                     if (sensor != null && sensor.width > 0f) focal * w / sensor.width else 0f,
                     if (sensor != null && sensor.height > 0f) focal * h / sensor.height else 0f,
@@ -97,6 +98,8 @@ internal class CameraCatalog(private val manager: CameraManager) {
             activeWidth = w,
             activeHeight = h,
             intrinsics5 = intrinsics,
+            intrinsicsSource = if (reported != null) "camera2" else "nominal",
+            poseReference = c.get(CameraCharacteristics.LENS_POSE_REFERENCE),
             distortion5 = distortion,
             distortionCalibrated = distortion.any { abs(it) > 1e-6f },
             poseTranslation3 = c.get(CameraCharacteristics.LENS_POSE_TRANSLATION)?.copyOf(3) ?: FloatArray(3),

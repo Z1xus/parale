@@ -3,6 +3,7 @@ const c = @cImport(@cInclude("jni.h"));
 const file = @import("file.zig");
 const compress = @import("compress.zig");
 const blur = @import("blur.zig");
+const tracking = @import("tracking.zig");
 const contact = @import("contact.zig");
 const dng = @import("dng.zig");
 const zip = @import("zip.zig");
@@ -168,6 +169,45 @@ export fn Java_us_z1x_parale_bridge_NativeBridge_scoreSharpnessLuma(env: Env, _:
     const h = positive(height) orelse return 0;
     const stride = positive(row_stride) orelse return 0;
     return blur.sharpness(y, w, h, stride);
+}
+
+export fn Java_us_z1x_parale_bridge_NativeBridge_createTracker(_: Env, _: c.jobject) c.jlong {
+    const tracker = alloc.create(tracking.Tracker) catch return 0;
+    tracker.* = .{};
+    return @bitCast(@intFromPtr(tracker));
+}
+
+export fn Java_us_z1x_parale_bridge_NativeBridge_freeTracker(_: Env, _: c.jobject, handle: c.jlong) void {
+    if (handle == 0) return;
+    const tracker: *tracking.Tracker = @ptrFromInt(@as(usize, @bitCast(handle)));
+    alloc.destroy(tracker);
+}
+
+export fn Java_us_z1x_parale_bridge_NativeBridge_track(
+    env: Env,
+    _: c.jobject,
+    handle: c.jlong,
+    y: c.jobject,
+    width: c.jint,
+    height: c.jint,
+    stride: c.jint,
+    reset: c.jboolean,
+    out: c.jfloatArray,
+) c.jint {
+    var data: tracking.Output = undefined;
+    if (handle == 0 or arrayLen(env, out) < data.len) return -1;
+    const tracker: *tracking.Tracker = @ptrFromInt(@as(usize, @bitCast(handle)));
+    const pixels = directBuffer(env, y) orelse return -1;
+    const n = tracker.track(
+        pixels,
+        positive(width) orelse return -1,
+        positive(height) orelse return -1,
+        positive(stride) orelse return -1,
+        reset != 0,
+        &data,
+    ) orelse return -1;
+    env.*.*.SetFloatArrayRegion.?(env, out, 0, @intCast(tracking.header + 3 * n), &data);
+    return @intCast(n);
 }
 
 const Callback = struct {

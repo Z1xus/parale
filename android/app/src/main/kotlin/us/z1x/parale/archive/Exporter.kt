@@ -15,12 +15,17 @@ import androidx.core.net.toUri
 import java.io.File
 import java.io.IOException
 import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import us.z1x.parale.core.ExportProgress
 import us.z1x.parale.core.SessionSummary
+import us.z1x.parale.core.SettingsStore
 
-class Exporter(private val context: Context) {
+class Exporter(private val context: Context, private val scope: CoroutineScope, private val settings: SettingsStore) {
     private val mutable = MutableStateFlow<ExportProgress>(ExportProgress.Idle)
     val progress = mutable.asStateFlow()
 
@@ -85,7 +90,22 @@ class Exporter(private val context: Context) {
         activityContext: Context,
         summary: SessionSummary,
     ) {
-        val file = File(summary.zipPath ?: return)
+        val source = File(summary.zipPath ?: return)
+        if (!settings.state.value.compactShare) return share(activityContext, source)
+        if (!begin()) return
+        scope.launch {
+            try {
+                val file = withContext(Dispatchers.IO) { compactShare(source, context.cacheDir) }
+                mutable.value = ExportProgress.Idle
+                share(activityContext, file)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                mutable.value = ExportProgress.Failed("Could not prepare the compact copy")
+            }
+        }
+    }
+
+    private fun share(activityContext: Context, file: File) {
         val uri = FileProvider.getUriForFile(activityContext, "${activityContext.packageName}.fileprovider", file)
         val send =
             Intent(Intent.ACTION_SEND)

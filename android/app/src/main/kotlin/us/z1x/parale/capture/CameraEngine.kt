@@ -26,6 +26,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import android.util.Range
@@ -102,6 +103,16 @@ class CameraEngine(
     private val cameraExecutor = Executor { handler.post(it) }
     private val ioHandler = Handler(HandlerThread("parale-camera-io").apply { start() }.looper)
     private val analysisHandler = Handler(HandlerThread("parale-analysis").apply { start() }.looper)
+    private val power = context.getSystemService(PowerManager::class.java)
+    private var nextThermalCheck = 0L
+
+    @Volatile private var tracker: FrameTracker? = null
+
+    @Volatile private var firstPreview: CaptureResult? = null
+
+    @Volatile var thermal = PowerManager.THERMAL_STATUS_NONE
+        private set
+    internal val guidance get() = tracker?.hint
     private val encoderHandler = Handler(HandlerThread("parale-encoder").apply { start() }.looper)
     private val workers = ThreadPoolExecutor(2, 2, 30, TimeUnit.SECONDS, LinkedBlockingQueue()).apply { allowCoreThreadTimeOut(true) }
     private val catalog = CameraCatalog(manager)
@@ -209,6 +220,9 @@ class CameraEngine(
                 result: TotalCaptureResult,
             ) {
                 if (session !== this@CameraEngine.session) return
+                val physical = CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID
+                val first = firstPreview
+                if (first?.request?.tag != request.tag || first?.get(physical) != result.get(physical)) firstPreview = result
                 lastResult = result
             }
         }
@@ -282,6 +296,9 @@ class CameraEngine(
         ImageReader.OnImageAvailableListener { reader ->
             val image = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return@OnImageAvailableListener
             image.use {
+                val preview = firstPreview ?: return@use
+                val index = activeFlow.value
+                if (preview.request.tag != index || it.timestamp < (preview.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L)) return@use
                 val y = it.planes[0]
                 val score = NativeBridge.scoreSharpnessLuma(y.buffer, it.width, it.height, y.rowStride)
                 synchronized(sharpness) {
@@ -289,8 +306,38 @@ class CameraEngine(
                     sharpness[nextScore] = score
                     nextScore = (nextScore + 1) % sharpness.size
                 }
+                val current = tracker ?: return@use
+                val physical = preview.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+                val camera = if (physical == null) index else specs.indexOfFirst { spec -> spec.physicalId == physical }
+                if (camera < 0) return@use
+                val now = SystemClock.elapsedRealtime()
+                if (now >= nextThermalCheck) {
+                    thermal = power.currentThermalStatus
+                    nextThermalCheck = now + 2000
+                }
+                try {
+                    current.accept(y.buffer, it.width, it.height, y.rowStride, it.timestamp, camera, thermal)
+                } catch (_: java.io.IOException) {
+                    tracker = null
+                    runCatching { current.close() }
+                }
             }
         }
+
+    internal fun startTracking(files: SessionFiles) {
+        analysisHandler.post {
+            runCatching { tracker?.close() }
+            tracker = FrameTracker(files.tracks)
+        }
+    }
+
+    internal suspend fun stopTracking() = suspendCoroutine<Unit> { done ->
+        analysisHandler.post {
+            runCatching { tracker?.close() }
+            tracker = null
+            done.resume(Unit)
+        }
+    }
 
     fun probeCamerasAsync() {
         handler.post { probe() }
@@ -610,11 +657,13 @@ class CameraEngine(
     }
 
     private fun closeReaders() {
+        firstPreview = null
         rawReader?.let { ioHandler.post { it.close() } }
         stillReader?.let { ioHandler.post { it.close() } }
         yuvReader?.let { reader ->
             analysisHandler.post {
                 reader.close()
+                tracker?.reset()
                 synchronized(sharpness) {
                     sharpTimes.fill(0)
                     sharpness.fill(0f)
@@ -773,6 +822,7 @@ class CameraEngine(
         val d = device ?: return false
         val c = catalog.chars(d.id) ?: return false
         val b = request(d, c) ?: return false
+        b.setTag(activeFlow.value)
         return runCatching { s.setRepeatingRequest(b.build(), if (recording != null) videoCallback else previewCallback, handler) }.isSuccess
     }
 
@@ -968,12 +1018,13 @@ class CameraEngine(
         if (parts.raw !is Slot.Ready && (!parts.keepStill || parts.still !is Slot.Ready)) return fail(shot, "The photo data was lost")
         val index = shot.nextIndex()
         val blur = blurScoreAt(ts)
+        val physical = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) ?: parts.physicalId
+        val tracking = tracker?.nearest(ts, specs.indexOfFirst { it.physicalId == physical })
         retire(shot)
         workers.execute {
             try {
-                val physical = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) ?: parts.physicalId
                 val c = catalog.chars(physical) ?: catalog.chars(parts.cameraId) ?: error("Camera info is missing")
-                val record = writePhoto(shot, index, parts, result, c, blur)
+                val record = writePhoto(shot, index, parts, result, c, blur, tracking)
                 main.post { shot.onSaved(record) }
             } catch (e: Exception) {
                 shot.onError(e.message ?: "Could not save the photo")
@@ -1005,11 +1056,11 @@ class CameraEngine(
         sharpness[last] >= best * 0.85f
     }
 
-    private fun blurScoreAt(ts: Long): Float = synchronized(sharpness) {
+    private fun blurScoreAt(ts: Long): Float? = synchronized(sharpness) {
         val nearby = sharpTimes.indices.filter { sharpTimes[it] != 0L && abs(sharpTimes[it] - ts) <= 200_000_000L }
-        val nearest = nearby.minByOrNull { abs(sharpTimes[it] - ts) } ?: return 0f
+        val nearest = nearby.minByOrNull { abs(sharpTimes[it] - ts) } ?: return null
         val best = nearby.maxOf { sharpness[it] }
-        if (best <= 0f) return 0f
+        if (best <= 0f) return null
         (1f - sharpness[nearest] / best).coerceIn(0f, 1f)
     }
 
@@ -1193,6 +1244,7 @@ class CameraEngine(
                     orientationDeg = rec.orientation,
                     bytes = rec.file.length() + rec.framesFile.length() + rec.previewFile.length(),
                     frameCount = frames.count,
+                    unmatchedFrames = frames.unmatched,
                 )
             } else {
                 rec.file.delete()

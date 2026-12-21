@@ -90,6 +90,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.TextUnit
@@ -318,6 +319,7 @@ fun CaptureScreen(
                     Arrangement.spacedBy(14.dp),
                     Alignment.CenterHorizontally,
                 ) {
+                    Guidance(hud.guidance.takeIf { hud.mode == ActiveMode.Camera })
                     AnimatedVisibility(total > 0 && idle, enter = fadeIn(tween(200)) + expandVertically(), exit = fadeOut(tween(150)) + shrinkVertically()) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                             FinishPill(onFinish)
@@ -512,6 +514,23 @@ private fun Lenses(
             ) {
                 Mono(lens.label, Modifier.graphicsLayer { rotationZ = spin.value }, ink)
             }
+        }
+    }
+}
+
+@Composable
+private fun Guidance(text: String?) {
+    var last by remember { mutableStateOf("") }
+    if (text != null) last = text
+    AnimatedVisibility(text != null, enter = fadeIn(tween(200)) + expandVertically(), exit = fadeOut(tween(150)) + shrinkVertically()) {
+        Box(Modifier.height(32.dp).glass(CircleShape).padding(horizontal = 14.dp), Alignment.Center) {
+            Text(
+                last,
+                color = LocalParaleColors.current.muted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.bodyMedium,
+            )
         }
     }
 }

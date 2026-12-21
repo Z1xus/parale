@@ -78,7 +78,15 @@ internal class Shot(
     var assembly: Assembly = Assembly.Queued
 }
 
-internal fun writePhoto(shot: Shot, index: Int, parts: Assembly.Awaiting, result: TotalCaptureResult, c: CameraCharacteristics, blur: Float): ShotRecord {
+internal fun writePhoto(
+    shot: Shot,
+    index: Int,
+    parts: Assembly.Awaiting,
+    result: TotalCaptureResult,
+    c: CameraCharacteristics,
+    blur: Float?,
+    tracking: JSONObject?,
+): ShotRecord {
     val raw = (parts.raw as? Slot.Ready)?.value
     val still = (parts.still as? Slot.Ready)?.value
     val name = "%04d".format(Locale.US, index)
@@ -166,10 +174,15 @@ internal fun writePhoto(shot: Shot, index: Int, parts: Assembly.Awaiting, result
             .put("aperture", aperture.toDouble())
             .put("zoom_ratio", (result.get(CaptureResult.CONTROL_ZOOM_RATIO) ?: 1f).toDouble())
             .put("orientation_deg", parts.orientation)
+            .put("device_orientation_deg", shot.captureOrientationDeg)
             .put("black_level", JSONArray(black.toList()))
             .put("white_level", white)
             .put("neutral_color_point", JSONArray(neutral.map { it.toDouble() }))
-            .put("blur_score", blur.toDouble())
+            .put("blur_score", blur?.toDouble() ?: JSONObject.NULL)
+            .put("tracking", tracking)
+            .put("distortion_correction_mode", result.get(CaptureResult.DISTORTION_CORRECTION_MODE))
+            .put("intrinsics_px", result.get(CaptureResult.LENS_INTRINSIC_CALIBRATION)?.let { JSONArray(it.toList()) })
+            .put("crop_ltrb_px", result.get(CaptureResult.SCALER_CROP_REGION)?.let { JSONArray(listOf(it.left, it.top, it.right, it.bottom)) })
     result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)?.let { t ->
         meta.put("color_correction_transform", JSONArray(Array(9) { Rational.ZERO }.also { t.copyElements(it, 0) }.map { it.toDouble() }))
     }
@@ -202,7 +215,7 @@ internal fun writePhoto(shot: Shot, index: Int, parts: Assembly.Awaiting, result
         focusDistanceDiopters = focus,
         rollingShutterSkewNs = skew,
         gravity3 = shot.gravity,
-        blurScore = blur,
+        blurScore = blur ?: 0f,
         angularVelRadS = shot.angularVel,
         bytes = bytes,
         ambientCct = shot.cct,

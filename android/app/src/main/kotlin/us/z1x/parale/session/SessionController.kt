@@ -2,11 +2,13 @@ package us.z1x.parale.session
 
 import android.app.Application
 import android.graphics.SurfaceTexture
+import android.net.Uri
 import android.opengl.GLSurfaceView
 import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -22,13 +24,16 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import us.z1x.parale.archive.Exporter
 import us.z1x.parale.archive.SessionStore
 import us.z1x.parale.archive.Snapshot
 import us.z1x.parale.archive.settingsJson
 import us.z1x.parale.capture.CameraEngine
 import us.z1x.parale.capture.DepthEngine
+import us.z1x.parale.capture.PhotoAnalysis
 import us.z1x.parale.capture.SensorHub
+import us.z1x.parale.capture.readCalibration
 import us.z1x.parale.core.ActiveMode
 import us.z1x.parale.core.CaptureHudState
 import us.z1x.parale.core.DepthRecord
@@ -42,6 +47,7 @@ import us.z1x.parale.core.SettingsState
 import us.z1x.parale.core.SettingsStore
 import us.z1x.parale.core.ShotRecord
 import us.z1x.parale.core.VideoRecord
+import us.z1x.parale.core.writeAtomic
 
 private sealed interface SessionState {
     data object Inactive : SessionState
@@ -53,7 +59,7 @@ private sealed interface SessionState {
     data object Discarding : SessionState
 }
 
-private class Capture(val files: SessionFiles, val settings: SettingsState, var cameraId: String) {
+private class Capture(val files: SessionFiles, val settings: SettingsState, var cameraId: String, val analysis: PhotoAnalysis) {
     val captureSettings = settingsJson(settings)
     val createdMs = System.currentTimeMillis()
     val startNs = SystemClock.elapsedRealtimeNanos()
@@ -102,7 +108,12 @@ class SessionController(app: Application) : AndroidViewModel(app) {
     private val depth = DepthEngine(app)
     val prefs = SettingsStore(app)
     val store = SessionStore(app, scope)
-    val exporter = Exporter(app)
+    val exporter = Exporter(app, scope, prefs)
+    private val calibration = app.getSharedPreferences("calibration", 0)
+    private var profiles by mutableStateOf(
+        JSONArray(calibration.getString("profiles", "[]")).let { list -> List(list.length(), list::getJSONObject) },
+    )
+    val calibrationLabels get() = profiles.map { "Lens ${it.getString("physical_id")} · ${it.getInt("width")} × ${it.getInt("height")}" }
     val previewSize = camera.previewSize
     val pendingWriteCount = camera.pendingWriteCount
     var recovery by mutableStateOf<FinishProgress?>(null)
@@ -141,6 +152,25 @@ class SessionController(app: Application) : AndroidViewModel(app) {
         if (visible && state == SessionState.Inactive) camera.preWarmOpen()
     }
 
+    fun importCalibration(uri: Uri) = serial {
+        try {
+            val value = withContext(Dispatchers.IO) {
+                val stream = requireNotNull(getApplication<Application>().contentResolver.openInputStream(uri))
+                stream.use(::readCalibration)
+            }
+            val fields = listOf("physical_id", "width", "height", "focus_diopters")
+            profiles = listOf(value) + profiles.filterNot { saved -> fields.all { saved.optString(it) == value.optString(it) } }
+            calibration.edit { putString("profiles", JSONArray(profiles).toString()) }
+        } catch (_: Exception) {
+            message = "Select a Parale calibration for this device"
+        }
+    }
+
+    fun clearCalibration() {
+        calibration.edit { remove("profiles") }
+        profiles = emptyList()
+    }
+
     fun open() {
         if (state != SessionState.Inactive) return
         state = SessionState.Starting
@@ -159,7 +189,19 @@ class SessionController(app: Application) : AndroidViewModel(app) {
                 message = e.message ?: "Could not start the scan"
                 return@serial
             }
-            val run = Capture(files, prefs.state.value, cameraId)
+            val settings = prefs.state.value
+            val selected = profiles.takeIf { it.isNotEmpty() }?.let {
+                try {
+                    withContext(Dispatchers.IO) { writeAtomic(files.calibration, JSONArray(it).toString()) }
+                    it
+                } catch (_: java.io.IOException) {
+                    message = "Could not save lens profile. Using device calibration."
+                    null
+                }
+            }.orEmpty()
+            val analysis = PhotoAnalysis(scope, camera, files, settings.markerSizeMm, selected)
+            val run = Capture(files, settings, cameraId, analysis)
+            camera.startTracking(files)
             val started = withContext(Dispatchers.IO) { sensors.startSession(files.imu.path, files.env.path, run.settings) }
             if (!started) message = "Motion sensors are off"
             state = SessionState.Active(run)
@@ -225,6 +267,7 @@ class SessionController(app: Application) : AndroidViewModel(app) {
             predictedBytes = run.estimate(camera.pendingWriteCount.value) + camera.liveVideoBytesEstimate.value + sensors.currentBytes(),
             deviceOrientationDeg = angle,
             blurWarning = ready && motion[6] > 0.35f,
+            guidance = camera.guidance ?: run.analysis.hint,
             lenses = camera.lenses,
             activeLensIndex = camera.activeLensIndex.value,
             aeAfLocked = camera.aeAfLocked.value,
@@ -259,6 +302,7 @@ class SessionController(app: Application) : AndroidViewModel(app) {
             onQueued = { scope.launch { run.hud = run.hud.copy(flashTick = run.hud.flashTick + 1) } },
             onSaved = { shot ->
                 run.shots += shot
+                run.analysis.submit(shot)
                 run.shotBytes += shot.bytes
                 run.hud = run.hud.copy(photoCount = run.shots.size)
                 store.persist(snapshot(run))
@@ -416,7 +460,9 @@ class SessionController(app: Application) : AndroidViewModel(app) {
             }
             val end = run.split(lensId())
             camera.closeCamera()
+            camera.stopTracking()
             val stats = withContext(Dispatchers.IO) { sensors.stopSession() }
+            run.analysis.finish()
             val final = snapshot(run)
             if (action != End.Finish) {
                 store.closeSession(final, action == End.Discard)
@@ -430,6 +476,8 @@ class SessionController(app: Application) : AndroidViewModel(app) {
             if (run.settings.autoSaveOnFinish) save(summary)
         } catch (e: Exception) {
             camera.closeCamera()
+            camera.stopTracking()
+            run.analysis.finish()
             withContext(Dispatchers.IO) { sensors.stopSession() }
             runCatching { store.closeSession(snapshot(run), false) }
             state = SessionState.Failed(e.message ?: "Could not finish")

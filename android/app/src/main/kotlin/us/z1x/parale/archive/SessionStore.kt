@@ -48,34 +48,11 @@ import us.z1x.parale.core.SessionSummary
 import us.z1x.parale.core.SettingsState
 import us.z1x.parale.core.ShotRecord
 import us.z1x.parale.core.VideoRecord
+import us.z1x.parale.core.writeAtomic
 import us.z1x.parale.core.writeVideoPreview
+import us.z1x.parale.core.writeVideoStrip
 
 private const val THUMB_PX = 320
-
-private val ARCHIVE_AGENTS_GUIDE =
-    """
-    # parale capture archive
-
-    Uncompressed STORE zip for direct random access. Every timestamp across photos, video frames, IMU, environmental sensors, and depth shares one hardware `CLOCK_BOOTTIME` nanosecond timeline (`start_ns`..`end_ns` in `manifest.json`).
-
-    ## Read order
-
-    1. Read `manifest.json` for cameras, intrinsics, extrinsics, segments, shots, videos, depth, and binary schemas.
-    2. Open `contact_sheet.webp` first to survey the whole scan in one image. Tile labels match `overview_tiles` and `shots[].id` or `videos[].id` 1:1.
-    3. Inspect `previews/*.webp` for fast vision passes. Decode `raw/*.dng` (linear Bayer sensor data, lossless JPEG compressed) and `meta/*.json` (color matrices, black/white levels) when metric photogrammetry or SfM precision is needed.
-
-    ## Coordinate frames and units
-
-    - `imu.bin.gz`: little-endian `<q6f` (32 B): `t_ns`, `ax,ay,az` (m/s^2, includes ~9.81 m/s^2 gravity), `gx,gy,gz` (rad/s) in Android sensor axes (+X right, +Y up, +Z out of screen).
-    - `env.bin.gz`: little-endian `<qB3x3f` (24 B): `t_ns`, `kind` (1 = magnetometer uT, 2 = barometer hPa), `x,y,z`.
-    - `video/*.frames.bin.gz`: little-endian `<3qfi` (32 B): `t_ns`, `exposure_ns`, `rolling_shutter_ns`, `focus_diopters`, `iso`, aligned 1:1 with the MP4 frames.
-    - `cameras[]`: EIS and OIS are disabled during capture for rigid extrinsics. If `distortion_calibrated` is `false`, `distortion_5` is zeroed and lens distortion must be solved in SfM.
-    - `depth/*.depth16.gz`: raw little-endian `uint16` millimeters (row-major `height x width`, 0 = invalid), paired with `uint8` confidence `0..255` (`*.conf8.gz`). `pose` is ARCore right-handed Y-up camera-to-world `[tx,ty,tz,qx,qy,qz,qw]`.
-
-    ## Metric scale
-
-    Check `contact_sheet.webp` for a ruler, tape measure, or known-size reference object to lock absolute scale in meters. Use `depth/` (when present) or `focus_distance_m` only as a coarse prior.
-    """.trimIndent() + "\n"
 
 private data class Preview(val id: String, val file: File)
 
@@ -171,16 +148,29 @@ class SessionStore(context: Context, private val scope: CoroutineScope) {
             }
             progress(FinishProgress(FinishStage.WRITING_INDEX, detail = "Compressing sensor data"))
 
+            val entries = shots.sortedBy { it.timestampNs }.json { shotJson(it, workDir) }
+            val analysis = indexShots(entries)
+            val tracks = gzip(files.tracks)
             val imu = gzip(files.imu).also { advance("Compressing sensor data") }
             val env = gzip(files.env).also { advance("Compressing sensor data") }
+            val videoEntries = JSONArray()
             val packedVideos =
                 videos.sortedBy { it.startNs }.map { v ->
                     val src = resolve(workDir, v.framesMetaPath)
                     val frames = if (src.extension == "gz") src else gzip(src)
+                    val video = resolve(workDir, v.videoPath)
                     val preview = v.previewPath?.let { resolve(workDir, it) }?.takeIf { it.length() > 0 }
-                        ?: writeVideoPreview(resolve(workDir, v.videoPath), size.pixels, files.preview(v.id))
+                        ?: writeVideoPreview(video, size.pixels, files.preview(v.id))
+                    val packed = v.copy(framesMetaPath = frames?.path ?: v.framesMetaPath, previewPath = preview?.path)
+                    val entry = videoJson(packed, workDir)
+                    if (frames == null || !frames.isFile) entry.put("frames_path", JSONObject.NULL)
+                    val strip = File(video.parentFile, "${v.id}.strip.webp")
+                    if (size.pixels > 0 && v.endNs - v.startNs >= 2_000_000_000L && writeVideoStrip(video, strip)) {
+                        entry.put("strip_path", rel(workDir, strip.path))
+                    }
+                    videoEntries.put(entry)
                     advance("Preparing videos")
-                    v.copy(framesMetaPath = frames?.path ?: v.framesMetaPath, previewPath = preview?.path)
+                    packed
                 }
             val previews = previewFiles(workDir, shots, packedVideos)
             val thumbSources = spread(previews, 4).map { it.file }
@@ -190,7 +180,7 @@ class SessionStore(context: Context, private val scope: CoroutineScope) {
             val manifest = File(workDir, "manifest.json")
             val manifestJson =
                 JSONObject()
-                    .put("schema_version", "1.0")
+                    .put("schema_version", "1.1")
                     .put("app", "parale")
                     .put("app_version", BuildConfig.VERSION_NAME)
                     .put("session_id", sessionId)
@@ -198,9 +188,10 @@ class SessionStore(context: Context, private val scope: CoroutineScope) {
                     .put("duration_ms", (endNs - startNs).coerceAtLeast(0) / 1_000_000)
                     .put("start_ns", startNs)
                     .put("end_ns", endNs)
-                    .put("clock_domain", "CLOCK_BOOTTIME_NS")
+                    .put("clock_domain", if (specs.all { it.timestampSource == "REALTIME" }) "CLOCK_BOOTTIME_NS" else "MIXED")
                     .put("device", deviceJson())
                     .put("capture_settings", captureSettings)
+                    .put("analysis", analysis)
                     .put(
                         "telemetry",
                         JSONObject()
@@ -212,7 +203,7 @@ class SessionStore(context: Context, private val scope: CoroutineScope) {
                             .put("imu_fields", JSONArray(listOf("t_ns", "ax_mps2", "ay_mps2", "az_mps2", "gx_rads", "gy_rads", "gz_rads")))
                             .put("env_record_format", "<qB3x3f")
                             .put("env_record_bytes", NativeBridge.envRecordBytes())
-                            .put("env_kinds", JSONObject().put("1", "mag_ut").put("2", "pressure_hpa"))
+                            .put("env_kinds", JSONObject().put("1", "mag_ut").put("2", "pressure_hpa").put("3", "acceleration_mps2"))
                             .put("imu_samples", imuSamples)
                             .put("env_samples", envSamples)
                             .put("dropped_samples", imuDropped),
@@ -225,12 +216,22 @@ class SessionStore(context: Context, private val scope: CoroutineScope) {
                     .put("overview_tiles", JSONArray(tiles))
                     .put("cameras", specs.json(::cameraJson))
                     .put("segments", segments.sortedBy { it.index }.json(::segmentJson))
-                    .put("shots", shots.sortedBy { it.timestampNs }.json { shotJson(it, workDir) })
-                    .put("videos", packedVideos.json { videoJson(it, workDir) })
+                    .put("shots", entries)
+                    .put("videos", videoEntries)
                     .put(
                         "counts",
                         JSONObject().put("photos", shots.size).put("videos", videos.size).put("depth_frames", depths.size),
                     )
+            if (tracks != null) {
+                manifestJson.put(
+                    "tracking",
+                    JSONObject()
+                        .put("file", tracks.name)
+                        .put("header", "<q6i31f")
+                        .put("fields", JSONArray(listOf("t_ns", "group", "camera_index", "width", "height", "count", "keyframe", "sharpness", "dark", "clipped", "motion_px", "tiles[27]")))
+                        .put("points", "count × <3f (id, x_px, y_px)"),
+                )
+            }
             if (depths.isNotEmpty()) {
                 manifestJson.put(
                     "depth",
@@ -243,7 +244,7 @@ class SessionStore(context: Context, private val scope: CoroutineScope) {
                 )
             }
             val guide = File(workDir, "AGENTS.md")
-            writeAtomic(guide, ARCHIVE_AGENTS_GUIDE)
+            writeAtomic(guide, archiveGuide(manifestJson))
             writeAtomic(manifest, manifestJson.toString(2))
             advance("Writing index")
 
@@ -614,18 +615,6 @@ private fun <T> spread(
     n: Int,
 ) = if (items.size <= n) items else List(n) { items[it * (items.size - 1) / (n - 1)] }
 
-private fun writeAtomic(
-    file: File,
-    text: String,
-) {
-    val tmp = File(file.path + ".tmp")
-    tmp.outputStream().use {
-        it.write(text.toByteArray())
-        it.fd.sync()
-    }
-    Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-}
-
 private fun resolve(
     dir: File,
     path: String,
@@ -659,6 +648,7 @@ internal fun settingsJson(s: SettingsState) = JSONObject()
     .put("record_spectral", s.recordSpectral)
     .put("blur_gate", s.blurGate)
     .put("ar_core_enabled", s.arCoreEnabled)
+    .put("marker_size_mm", s.markerSizeMm.toDouble())
 
 private fun cameraJson(c: CameraSpec) = JSONObject()
     .put("id", c.id)
@@ -669,6 +659,8 @@ private fun cameraJson(c: CameraSpec) = JSONObject()
     .put("sensor_size_mm", floats(floatArrayOf(c.sensorWidthMm, c.sensorHeightMm)))
     .put("active_array_px", JSONArray().put(c.activeWidth).put(c.activeHeight))
     .put("intrinsics_px", floats(c.intrinsics5))
+    .put("intrinsics_source", c.intrinsicsSource)
+    .put("lens_pose_reference", c.poseReference ?: JSONObject.NULL)
     .put("distortion_5", floats(c.distortion5))
     .put("distortion_calibrated", c.distortionCalibrated)
     .put("pose_translation_m", floats(c.poseTranslation3))
@@ -692,6 +684,8 @@ private fun parseCamera(o: JSONObject): CameraSpec {
         activeWidth = active.getInt(0),
         activeHeight = active.getInt(1),
         intrinsics5 = o.getJSONArray("intrinsics_px").floats(),
+        intrinsicsSource = o.optString("intrinsics_source", "unknown"),
+        poseReference = if (o.isNull("lens_pose_reference")) null else o.getInt("lens_pose_reference"),
         distortion5 = o.getJSONArray("distortion_5").floats(),
         distortionCalibrated = o.getBoolean("distortion_calibrated"),
         poseTranslation3 = o.getJSONArray("pose_translation_m").floats(),
@@ -770,6 +764,7 @@ private fun videoJson(
     .put("bit_depth", v.bitDepth)
     .put("orientation_deg", v.orientationDeg ?: JSONObject.NULL)
     .put("frame_count", v.frameCount)
+    .put("unmatched_frames", v.unmatchedFrames ?: JSONObject.NULL)
     .put("bytes", v.bytes)
 
 private fun parseVideo(o: JSONObject) = VideoRecord(
@@ -788,6 +783,7 @@ private fun parseVideo(o: JSONObject) = VideoRecord(
     orientationDeg = if (o.isNull("orientation_deg")) null else o.getInt("orientation_deg"),
     bytes = o.getLong("bytes"),
     frameCount = o.getInt("frame_count"),
+    unmatchedFrames = if (o.isNull("unmatched_frames")) null else o.getInt("unmatched_frames"),
 )
 
 private fun depthJson(
@@ -797,6 +793,10 @@ private fun depthJson(
     .put("id", d.id)
     .put("timestamp_ns", d.timestampNs)
     .put("depth_path", rel(dir, d.depthPath))
+    .put("color_path", d.colorPath?.let { rel(dir, it) } ?: JSONObject.NULL)
+    .put("frame_timestamp_ns", d.frameTimestampNs)
+    .put("camera_timestamp_ns", d.cameraTimestampNs.takeIf { it > 0L } ?: JSONObject.NULL)
+    .put("pass_id", d.passId)
     .put("confidence_path", rel(dir, d.confPath))
     .put("width", d.width)
     .put("height", d.height)
@@ -808,6 +808,10 @@ private fun parseDepth(o: JSONObject) = DepthRecord(
     id = o.getString("id"),
     timestampNs = o.getLong("timestamp_ns"),
     depthPath = o.getString("depth_path"),
+    colorPath = o.str("color_path"),
+    frameTimestampNs = o.optLong("frame_timestamp_ns", o.getLong("timestamp_ns")),
+    cameraTimestampNs = o.optLong("camera_timestamp_ns"),
+    passId = o.optInt("pass_id"),
     confPath = o.getString("confidence_path"),
     width = o.getInt("width"),
     height = o.getInt("height"),
