@@ -22,6 +22,7 @@ pub fn build(b: *std.Build) void {
         module.addCMacro("__ANDROID_MIN_SDK_VERSION__", "33");
         module.linkSystemLibrary("android", .{});
         module.linkSystemLibrary("log", .{});
+        module.linkSystemLibrary("z", .{});
         const lib = b.addLibrary(.{ .linkage = .dynamic, .name = "parale", .root_module = module });
         lib.setLibCFile(b.addWriteFiles().add("libc.txt", b.fmt(
             "include_dir={0s}/include\nsys_include_dir={0s}/include/{1s}\ncrt_dir={0s}/lib/{1s}/33\nmsvc_lib_dir=\nkernel32_lib_dir=\ngcc_dir=\n",

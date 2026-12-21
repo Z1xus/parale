@@ -11,6 +11,10 @@ object NativeBridge {
         System.loadLibrary("parale")
     }
 
+    external fun imuRecordBytes(): Int
+
+    external fun envRecordBytes(): Int
+
     external fun startImuSession(imuOutPath: String, envOutPath: String, maxRateHz: Int, useDirectChannel: Boolean, recordMag: Boolean, recordBaro: Boolean): Long
 
     external fun stopImuSession(handle: Long): LongArray

@@ -1,6 +1,7 @@
 const std = @import("std");
 
-const V = @Vector(16, i32);
+const V = @Vector(16, i16);
+const Sum = @Vector(16, i32);
 const even: @Vector(16, i32) = std.simd.iota(i32, 16) * @as(V, @splat(2));
 const odd: @Vector(16, i32) = even + @as(V, @splat(1));
 
@@ -27,14 +28,15 @@ pub fn sharpness(y: []const u8, width: usize, height: usize, stride: usize) f32 
         const up = y[(row - 1) * stride ..];
         const mid = y[row * stride ..];
         const dn = y[(row + 1) * stride ..];
-        var vs: V = @splat(0);
-        var vq: V = @splat(0);
+        var vs: Sum = @splat(0);
+        var vq: Sum = @splat(0);
         var x = x0;
         while (x + 30 < x1) : (x += 32) {
             const lap = pick(mid[x - 1 ..][0..32], odd) * @as(V, @splat(4)) - pick(mid[x - 1 ..][0..32], even) -
                 pick(mid[x + 1 ..][0..32], even) - pick(up[x..][0..32], even) - pick(dn[x..][0..32], even);
             vs += lap;
-            vq += lap * lap;
+            const wide: Sum = lap;
+            vq += wide * wide;
             n += 16;
         }
         sum += @reduce(.Add, vs);

@@ -1,15 +1,25 @@
 package us.z1x.parale.core
 
+import androidx.compose.runtime.Immutable
+
+@Immutable
+class FrozenList<T>(items: Collection<T>) : AbstractList<T>() {
+    private val values = items.toList()
+    override val size get() = values.size
+    override fun get(index: Int) = values[index]
+}
+
 enum class PhotoFormat { RAW_DNG, HEIC_10, RAW_AND_HEIC }
 
 enum class VideoResolution { UHD_4K, FHD_1080 }
 
 enum class VideoFps { FPS_30, FPS_60 }
 
-enum class PreviewSize { PX_1600, PX_2048, OFF }
+enum class PreviewSize(val pixels: Int) { PX_1600(1600), PX_2048(2048), OFF(0) }
 
 enum class ImuRateMode { DIRECT_MAX, HZ_200 }
 
+@Immutable
 data class SettingsState(
     val photoFormat: PhotoFormat = PhotoFormat.RAW_DNG,
     val maxResolution: Boolean = true,
@@ -91,6 +101,7 @@ data class VideoRecord(
     val height: Int,
     val fps: Int,
     val bitDepth: Int,
+    val orientationDeg: Int?,
     val bytes: Long,
     val frameCount: Int,
 )
@@ -115,6 +126,7 @@ data class SegmentRecord(
     val cameraId: String,
 )
 
+@Immutable
 data class SessionSummary(
     val id: String,
     val createdEpochMs: Long,
@@ -124,65 +136,83 @@ data class SessionSummary(
     val depthCount: Int,
     val sizeBytes: Long,
     val zipPath: String?,
-    val workDirPath: String,
-    val thumbnailPaths: List<String>,
-    val incomplete: Boolean,
+    val thumbnailPaths: FrozenList<String>,
     val exportedUri: String?,
     val arCoreUsed: Boolean,
-)
+) {
+    val incomplete get() = zipPath == null
+}
 
 enum class FinishStage { IDLE, STOPPING_VIDEO, COMPRESSING_RAW, WRITING_INDEX, PACKING_ARCHIVE, DONE, ERROR }
 
+@Immutable
 data class FinishProgress(
     val stage: FinishStage = FinishStage.IDLE,
     val fraction: Float = 0f,
-    val current: Int = 0,
-    val total: Int = 0,
-    val bytesDone: Long = 0L,
-    val bytesTotal: Long = 0L,
     val detail: String = "",
     val outputSession: SessionSummary? = null,
 )
 
-data class ExportProgress(
-    val active: Boolean = false,
-    val bytesDone: Long = 0L,
-    val bytesTotal: Long = 0L,
-    val done: Boolean = false,
-    val savedLabel: String = "",
-    val error: String? = null,
-)
+@Immutable
+sealed interface ExportProgress {
+    data object Idle : ExportProgress
+    data class Writing(val bytesDone: Long, val bytesTotal: Long) : ExportProgress {
+        val fraction get() = (bytesDone.toFloat() / bytesTotal.coerceAtLeast(1)).coerceIn(0f, 1f)
+    }
+    data class Saved(val label: String) : ExportProgress
+    data class Failed(val message: String) : ExportProgress
+}
 
-enum class UpdateState { IDLE, CHECKING, DOWNLOADING, UP_TO_DATE, FAILED }
+sealed interface UpdateState {
+    data object Idle : UpdateState
+    data object Checking : UpdateState
+    data object Downloading : UpdateState
+    data object Staged : UpdateState
+    data class Installing(val id: Int) : UpdateState
+    data object UpToDate : UpdateState
+    data object Failed : UpdateState
+    val updating get() = this == Downloading || this is Installing
+}
 
+@Immutable
 data class LensOption(
     val cameraId: String,
     val physicalId: String,
     val label: String,
-    val focalLengthMm: Float,
     val zoomRatio: Float,
 )
 
+@Immutable
+sealed interface ActiveMode {
+    data object Camera : ActiveMode
+    data class Video(val locked: Boolean = false, val startedMs: Long? = null) : ActiveMode
+    data object ReleasingCamera : ActiveMode
+    data class Depth(val generation: Long, val stopping: Boolean = false) : ActiveMode
+    data object StoppingVideo : ActiveMode
+}
+
+@Immutable
 data class CaptureHudState(
-    val sessionActive: Boolean = false,
+    val mode: ActiveMode = ActiveMode.Camera,
     val elapsedMs: Long = 0L,
     val photoCount: Int = 0,
     val videoCount: Int = 0,
     val depthCount: Int = 0,
     val predictedBytes: Long = 0L,
-    val isRecordingVideo: Boolean = false,
-    val isVideoLocked: Boolean = false,
     val videoElapsedMs: Long = 0L,
     val activeLensIndex: Int = 0,
-    val lenses: List<LensOption> = emptyList(),
-    val gyroStability: Float = 1f,
+    val lenses: FrozenList<LensOption> = FrozenList(emptyList()),
+    val deviceOrientationDeg: Int = 0,
+    val orientationLocked: Boolean = false,
     val blurWarning: Boolean = false,
     val aeAfLocked: Boolean = false,
-    val arCoreActive: Boolean = false,
     val arCoreAvailable: Boolean = false,
     val depthTrackingOk: Boolean = false,
-    val pendingWrites: Int = 0,
     val focusPointX: Float = -1f,
     val focusPointY: Float = -1f,
     val flashTick: Long = 0L,
-)
+) {
+    val arCoreActive get() = mode is ActiveMode.Depth
+    val isRecordingVideo get() = mode is ActiveMode.Video || mode == ActiveMode.StoppingVideo
+    val isVideoLocked get() = mode is ActiveMode.Video && mode.locked
+}

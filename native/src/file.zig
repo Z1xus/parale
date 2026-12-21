@@ -49,6 +49,7 @@ pub fn writeAll(fd: c_int, bytes: []const u8) Error!void {
             if (c.errno(n) == .INTR) continue;
             return error.WriteFailed;
         }
+        if (n == 0) return error.WriteFailed;
         done += @intCast(n);
     }
 }
@@ -61,6 +62,7 @@ pub fn pwriteAll(fd: c_int, bytes: []const u8, offset: u64) Error!void {
             if (c.errno(n) == .INTR) continue;
             return error.WriteFailed;
         }
+        if (n == 0) return error.WriteFailed;
         done += @intCast(n);
     }
 }

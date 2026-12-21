@@ -7,24 +7,22 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.Handler
 import android.os.HandlerThread
+import kotlin.math.pow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import us.z1x.parale.bridge.NativeBridge
 import us.z1x.parale.core.ImuRateMode
 import us.z1x.parale.core.SettingsState
-import kotlin.math.pow
 
 data class ImuSessionStats(
     val imuSamples: Long,
     val envSamples: Long,
-    val imuBytes: Long,
-    val envBytes: Long,
     val dropped: Long,
 )
 
 class SensorHub(
-    private val context: Context,
+    context: Context,
 ) {
     private val manager = context.getSystemService(SensorManager::class.java)
     private val rearLight: Sensor? = findRearLight()
@@ -55,6 +53,7 @@ class SensorHub(
         settings: SettingsState,
     ): Boolean {
         stopSession()
+        ambient.value = 0f
         val direct = settings.imuRate == ImuRateMode.DIRECT_MAX
         val started =
             runCatching {
@@ -65,18 +64,21 @@ class SensorHub(
         if (settings.recordSpectral && sensor != null) {
             val thread = HandlerThread("parale-spectral").apply { start() }
             spectralThread = thread
-            manager.registerListener(spectralListener, sensor, SensorManager.SENSOR_DELAY_NORMAL, Handler(thread.looper))
+            if (!runCatching { manager.registerListener(spectralListener, sensor, SensorManager.SENSOR_DELAY_NORMAL, Handler(thread.looper)) }.getOrDefault(false)) {
+                spectralThread = null
+                thread.quitSafely()
+            }
         }
         return started != 0L
     }
 
-    fun pollMotion(out9: FloatArray): Boolean = synchronized(lock) { handle != 0L && NativeBridge.pollMotionState(handle, out9) }
+    fun pollMotion(out: FloatArray): Boolean = synchronized(lock) { handle != 0L && NativeBridge.pollMotionState(handle, out) }
 
     fun currentBytes(): Long = synchronized(lock) { if (handle != 0L) NativeBridge.getImuBytesWritten(handle) else 0L }
 
     fun stopSession(): ImuSessionStats {
         spectralThread?.let {
-            manager.unregisterListener(spectralListener)
+            runCatching { manager.unregisterListener(spectralListener) }
             it.quitSafely()
         }
         spectralThread = null
@@ -87,7 +89,7 @@ class SensorHub(
                 if (h != 0L) runCatching { NativeBridge.stopImuSession(h) }.getOrNull() else null
             } ?: LongArray(0)
         val at = { i: Int -> counts.getOrElse(i) { 0L } }
-        return ImuSessionStats(at(0), at(1), at(2), at(3), at(4))
+        return ImuSessionStats(at(0), at(1), at(4))
     }
 
     private fun findRearLight(): Sensor? {

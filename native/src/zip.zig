@@ -14,7 +14,7 @@ const report_every = 2 * 1024 * 1024;
 
 const Buffers = struct {
     sink: [64 * 1024]u8,
-    data: [256 * 1024]u8,
+    data: [1024 * 1024]u8,
 };
 
 fn dosTime() [2]u16 {

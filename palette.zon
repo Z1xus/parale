@@ -7,7 +7,6 @@
     .text = "#f3eaf5",
     .muted = "#c5aacd",
     .dim = "#a390aa",
-    .rim = "#646f2a",
     .tile = "#1a141c",
     .tile_2 = "#221a25",
     .tile_3 = "#2c2230",

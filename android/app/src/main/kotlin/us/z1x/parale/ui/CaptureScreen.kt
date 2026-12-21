@@ -8,17 +8,22 @@ import android.view.TextureView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -33,7 +38,9 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -47,12 +54,14 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,32 +73,32 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlurEffect
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.graphics.takeOrElse
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.util.lerp
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.delay
 import us.z1x.parale.R
+import us.z1x.parale.core.ActiveMode
 import us.z1x.parale.core.CaptureHudState
 import us.z1x.parale.core.ExportProgress
 import us.z1x.parale.core.FinishProgress
@@ -100,8 +109,8 @@ import us.z1x.parale.core.SettingsState
 import us.z1x.parale.ui.theme.ChipTone
 import us.z1x.parale.ui.theme.GlassCard
 import us.z1x.parale.ui.theme.GlassConfirmDialog
-import us.z1x.parale.ui.theme.GlassIconButton
 import us.z1x.parale.ui.theme.GlassPillButton
+import us.z1x.parale.ui.theme.GlassRim
 import us.z1x.parale.ui.theme.GlassSheet
 import us.z1x.parale.ui.theme.LocalBackdropLayer
 import us.z1x.parale.ui.theme.LocalParaleColors
@@ -117,19 +126,16 @@ import us.z1x.parale.ui.theme.pressFx
 import us.z1x.parale.ui.theme.rememberThumbnail
 import kotlin.math.roundToInt
 
-private val Rim =
-    Brush.linearGradient(
-        0f to Color.White.copy(alpha = 0.4f),
-        0.3f to Color.White.copy(alpha = 0.08f),
-        0.6f to Color.White.copy(alpha = 0.03f),
-        1f to Color.White.copy(alpha = 0.24f),
-    )
+private val Scrim = Color.Black.copy(alpha = 0.32f)
 
 @Composable
 private fun Modifier.glass(
     shape: Shape,
-    fill: Color = LocalParaleColors.current.glass.copy(alpha = 0.14f),
-): Modifier = clip(shape).lens(shape).background(fill).border(1.dp, Rim, shape)
+    fill: Color = Color.Unspecified,
+): Modifier {
+    val c = LocalParaleColors.current
+    return clip(shape).lens(shape).background(fill.takeOrElse { c.glass.copy(alpha = 0.16f).compositeOver(Scrim) }).border(1.dp, GlassRim, shape)
+}
 
 @Composable
 private fun Mono(
@@ -162,6 +168,50 @@ private fun Bar(
 }
 
 @Composable
+private fun CamButton(
+    iconRes: Int,
+    description: String,
+    onClick: () -> Unit,
+    spin: State<Float>,
+    modifier: Modifier = Modifier,
+    tint: Color = LocalParaleColors.current.text,
+    fill: Color = Color.Unspecified,
+) {
+    val haptic = LocalHapticFeedback.current
+    Box(
+        modifier.size(40.dp).pressFx(false).glass(CircleShape, fill).clickable {
+            haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
+            onClick()
+        },
+        Alignment.Center,
+    ) {
+        Icon(painterResource(iconRes), description, Modifier.size(20.dp).graphicsLayer { rotationZ = spin.value }, tint = tint)
+    }
+}
+
+@Composable
+private fun HudPill(
+    spacing: Dp = 8.dp,
+    content: @Composable RowScope.() -> Unit,
+) = Row(
+    Modifier.height(40.dp).glass(CircleShape).padding(horizontal = 14.dp),
+    Arrangement.spacedBy(spacing),
+    Alignment.CenterVertically,
+    content,
+)
+
+@Composable
+private fun Metric(
+    iconRes: Int,
+    value: Int,
+) {
+    Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(painterResource(iconRes), null, Modifier.size(16.dp), tint = LocalParaleColors.current.muted)
+        Mono("$value")
+    }
+}
+
+@Composable
 fun CaptureScreen(
     hud: CaptureHudState,
     previewSize: AndroidSize,
@@ -169,7 +219,7 @@ fun CaptureScreen(
     finish: FinishProgress,
     export: ExportProgress,
     onSurfaceReady: (SurfaceTexture, Int, Int) -> Unit,
-    onSurfaceDestroyed: () -> Unit,
+    onSurfaceDestroyed: (SurfaceTexture) -> Unit,
     onGlSurfaceCreated: (GLSurfaceView) -> Unit,
     onShutter: () -> Unit,
     onVideoStart: () -> Unit,
@@ -178,6 +228,7 @@ fun CaptureScreen(
     onVideoCancel: () -> Unit,
     onLensSelect: (Int) -> Unit,
     onToggleDepth: () -> Unit,
+    onToggleOrientation: () -> Unit,
     onFocus: (Float, Float, Boolean) -> Unit,
     onUnlockAeAf: () -> Unit,
     onFinish: () -> Unit,
@@ -200,14 +251,18 @@ fun CaptureScreen(
         }
     }
     val locked = hud.aeAfLocked
-    val stability = rememberUpdatedState(hud.gyroStability)
     val predicted = rememberUpdatedState(hud.predictedBytes)
-    val depthDot by animateColorAsState(if (hud.depthTrackingOk) c.ok else c.warn, tween(300))
+    var turn by remember { mutableFloatStateOf(-hud.deviceOrientationDeg.toFloat()) }
+    LaunchedEffect(hud.deviceOrientationDeg) {
+        turn += ((-hud.deviceOrientationDeg - turn) % 360f + 540f) % 360f - 180f
+    }
+    val spin = animateFloatAsState(turn, spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessLow))
+    val idle = !hud.isRecordingVideo
     val session = finish.outputSession
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         Viewfinder(
-            hud.arCoreActive,
+            (hud.mode as? ActiveMode.Depth)?.generation,
             previewSize,
             onSurfaceReady,
             onSurfaceDestroyed,
@@ -230,63 +285,68 @@ fun CaptureScreen(
             Box(Modifier.fillMaxSize().graphicsLayer { alpha = intro.value }) {
                 FocusReticle(hud.focusPointX, hud.focusPointY, locked)
                 Row(
-                    Modifier.align(Alignment.TopStart).safeDrawingPadding().padding(12.dp),
-                    Arrangement.spacedBy(10.dp),
-                    Alignment.CenterVertically,
+                    Modifier.align(Alignment.TopStart).fillMaxWidth().safeDrawingPadding().padding(horizontal = 16.dp, vertical = 12.dp),
+                    Arrangement.spacedBy(8.dp),
+                    Alignment.Top,
                 ) {
-                    GlassIconButton(R.drawable.ic_close, "Discard", discard)
-                    Row(
-                        Modifier.height(36.dp).glass(CircleShape).padding(horizontal = 12.dp),
-                        Arrangement.spacedBy(8.dp),
-                        Alignment.CenterVertically,
+                    CamButton(R.drawable.ic_close, "Discard", discard, spin)
+                    FlowRow(
+                        Modifier.weight(1f),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        PulseDot(c.accent)
-                        Mono("${formatClock(hud.elapsedMs)} · $total", size = 12.sp)
-                    }
-                }
-                if (settings.arCoreEnabled && hud.arCoreAvailable) {
-                    Box(Modifier.align(Alignment.TopEnd).safeDrawingPadding().padding(12.dp)) {
-                        GlassIconButton(
-                            R.drawable.ic_depth,
-                            "Depth",
-                            onToggleDepth,
-                            tint = if (hud.arCoreActive) c.accent else c.muted,
-                        )
-                        if (hud.arCoreActive) Box(Modifier.align(Alignment.TopEnd).size(8.dp).background(depthDot, CircleShape))
-                    }
-                }
-                Box(
-                    Modifier.align(Alignment.BottomCenter).fillMaxWidth().safeDrawingPadding().padding(horizontal = 20.dp, vertical = 20.dp),
-                ) {
-                    AnimatedVisibility(
-                        !hud.isRecordingVideo,
-                        Modifier.align(Alignment.BottomStart).padding(bottom = 14.dp),
-                        enter = fadeIn(tween(200)),
-                        exit = fadeOut(tween(200)),
-                    ) {
-                        FinishPill(total, predicted, onFinish, onDiscard)
-                    }
-                    Column(Modifier.align(Alignment.BottomCenter), horizontalAlignment = Alignment.CenterHorizontally) {
-                        AnimatedVisibility(
-                            hud.lenses.size >= 2 && !hud.isRecordingVideo && !hud.arCoreActive,
-                            enter = fadeIn(tween(200)) + expandVertically(),
-                            exit = fadeOut(tween(150)) + shrinkVertically(),
-                        ) {
-                            Lenses(hud.lenses, hud.activeLensIndex, onLensSelect, Modifier.padding(bottom = 16.dp))
+                        HudPill {
+                            PulseDot(c.accent)
+                            Mono(formatClock(hud.elapsedMs))
                         }
-                        Shutter(
-                            stability,
-                            hud.blurWarning,
-                            hud.isRecordingVideo,
-                            hud.isVideoLocked,
-                            hud.videoElapsedMs,
-                            onShutter,
-                            onVideoStart,
-                            onVideoLock,
-                            onVideoStop,
-                            onVideoCancel,
-                        )
+                        AnimatedVisibility(total > 0, enter = fadeIn(tween(200)) + expandHorizontally(), exit = fadeOut(tween(150)) + shrinkHorizontally()) {
+                            HudPill(12.dp) {
+                                Metric(R.drawable.ic_camera, hud.photoCount)
+                                if (hud.videoCount > 0) Metric(R.drawable.ic_video, hud.videoCount)
+                                if (hud.depthCount > 0) Metric(R.drawable.ic_depth, hud.depthCount)
+                            }
+                        }
                     }
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp), horizontalAlignment = Alignment.End) {
+                        OrientationPill(hud.deviceOrientationDeg, hud.orientationLocked || hud.isRecordingVideo, spin, onToggleOrientation)
+                        if (settings.arCoreEnabled && hud.arCoreAvailable) DepthButton(hud.arCoreActive, hud.depthTrackingOk, spin, onToggleDepth)
+                    }
+                }
+                Column(
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth().safeDrawingPadding().padding(horizontal = 16.dp, vertical = 20.dp),
+                    Arrangement.spacedBy(14.dp),
+                    Alignment.CenterHorizontally,
+                ) {
+                    AnimatedVisibility(total > 0 && idle, enter = fadeIn(tween(200)) + expandVertically(), exit = fadeOut(tween(150)) + shrinkVertically()) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            FinishPill(onFinish)
+                            SizePill(predicted)
+                        }
+                    }
+                    AnimatedVisibility(
+                        hud.lenses.size >= 2 && idle && !hud.arCoreActive,
+                        enter = fadeIn(tween(200)) + expandVertically(),
+                        exit = fadeOut(tween(150)) + shrinkVertically(),
+                    ) {
+                        Lenses(hud.lenses, hud.activeLensIndex, onLensSelect, spin)
+                    }
+                    AnimatedVisibility(!idle, enter = fadeIn(tween(200)) + expandVertically(), exit = fadeOut(tween(150)) + shrinkVertically()) {
+                        HudPill {
+                            PulseDot(c.accent)
+                            Mono(formatClock(hud.videoElapsedMs))
+                        }
+                    }
+                    Shutter(
+                        hud.blurWarning,
+                        hud.isRecordingVideo,
+                        hud.isVideoLocked,
+                        spin,
+                        onShutter,
+                        onVideoStart,
+                        onVideoLock,
+                        onVideoStop,
+                        onVideoCancel,
+                    )
                 }
             }
             FinishOverlay(finish, onDone)
@@ -312,18 +372,18 @@ fun CaptureScreen(
 
 @Composable
 private fun Viewfinder(
-    arCore: Boolean,
+    depthGeneration: Long?,
     previewSize: AndroidSize,
     onSurfaceReady: (SurfaceTexture, Int, Int) -> Unit,
-    onSurfaceDestroyed: () -> Unit,
+    onSurfaceDestroyed: (SurfaceTexture) -> Unit,
     onGlSurfaceCreated: (GLSurfaceView) -> Unit,
     modifier: Modifier,
 ) {
     val ready by rememberUpdatedState(onSurfaceReady)
     val destroyed by rememberUpdatedState(onSurfaceDestroyed)
     val currentPreview by rememberUpdatedState(previewSize)
-    Crossfade(arCore, modifier, tween(300)) { gl ->
-        if (gl) {
+    Crossfade(depthGeneration, modifier, tween(300)) { generation ->
+        if (generation != null) {
             AndroidView({ GLSurfaceView(it).also(onGlSurfaceCreated) }, Modifier.fillMaxSize())
         } else {
             AndroidView(
@@ -350,7 +410,7 @@ private fun Viewfinder(
                                 }
 
                                 override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
-                                    destroyed()
+                                    destroyed(surface)
                                     return true
                                 }
 
@@ -429,18 +489,18 @@ private fun Lenses(
     lenses: List<LensOption>,
     active: Int,
     onSelect: (Int) -> Unit,
-    modifier: Modifier = Modifier,
+    spin: State<Float>,
 ) {
     val c = LocalParaleColors.current
     val haptic = LocalHapticFeedback.current
-    Row(modifier.glass(CircleShape).padding(4.dp), Arrangement.spacedBy(2.dp)) {
+    Row(Modifier.glass(CircleShape).padding(4.dp), Arrangement.spacedBy(4.dp)) {
         lenses.forEachIndexed { i, lens ->
             val on = i == active
             val fill by animateColorAsState(if (on) Color.White.copy(alpha = 0.18f) else Color.Transparent, tween(200))
-            val ink by animateColorAsState(if (on) c.accent else c.muted, tween(200))
+            val ink by animateColorAsState(if (on) c.accent else c.text, tween(200))
             Box(
                 Modifier
-                    .size(38.dp)
+                    .size(40.dp)
                     .clip(CircleShape)
                     .background(fill)
                     .clickable {
@@ -449,66 +509,128 @@ private fun Lenses(
                     },
                 Alignment.Center,
             ) {
-                Mono(lens.label, color = ink)
+                Mono(lens.label, Modifier.graphicsLayer { rotationZ = spin.value }, ink)
             }
         }
     }
 }
 
 @Composable
-private fun FinishPill(
-    total: Int,
-    bytes: State<Long>,
-    onFinish: () -> Unit,
-    onDiscard: () -> Unit,
-) {
+private fun FinishPill(onFinish: () -> Unit) {
     val c = LocalParaleColors.current
-    val has = total > 0
+    val haptic = LocalHapticFeedback.current
     Row(
         Modifier
-            .height(48.dp)
-            .pressFx(false)
-            .glass(CircleShape)
-            .clickable(onClick = if (has) onFinish else onDiscard)
-            .padding(horizontal = 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
+            .height(44.dp)
+            .pressFx(true)
+            .glass(CircleShape, c.accent.copy(alpha = 0.9f))
+            .clickable {
+                haptic.performHapticFeedback(HapticFeedbackType.Confirm)
+                onFinish()
+            }.padding(start = 16.dp, end = 20.dp),
+        Arrangement.spacedBy(8.dp),
+        Alignment.CenterVertically,
     ) {
-        Crossfade(has) {
-            Icon(
-                painterResource(if (it) R.drawable.ic_check else R.drawable.ic_close),
-                if (it) "Finish" else "Discard",
-                Modifier.size(20.dp),
-                tint = c.text,
-            )
-        }
-        AnimatedVisibility(has) { Predicted(bytes) }
+        Icon(painterResource(R.drawable.ic_check), null, Modifier.size(18.dp), tint = c.onAccent)
+        Text("Finish", color = c.onAccent, maxLines = 1, style = MaterialTheme.typography.labelLarge)
     }
 }
 
 @Composable
-private fun Predicted(bytes: State<Long>) {
+private fun SizePill(bytes: State<Long>) {
     val shown by animateFloatAsState(bytes.value.toFloat(), tween(500))
-    Mono(formatBytes(shown.toLong()), Modifier.padding(start = 8.dp))
+    Box(Modifier.height(36.dp).glass(CircleShape).padding(horizontal = 12.dp), Alignment.Center) {
+        Mono(formatBytes(shown.toLong()), color = LocalParaleColors.current.muted)
+    }
+}
+
+@Composable
+private fun OrientationPill(
+    deg: Int,
+    locked: Boolean,
+    spin: State<Float>,
+    onToggle: () -> Unit,
+) {
+    val c = LocalParaleColors.current
+    val haptic = LocalHapticFeedback.current
+    val ink by animateColorAsState(if (locked) c.accent else c.text, tween(200))
+    Row(
+        Modifier
+            .height(40.dp)
+            .pressFx(false)
+            .glass(CircleShape, if (locked) c.accent.copy(alpha = 0.22f).compositeOver(Scrim) else Color.Unspecified)
+            .clickable {
+                haptic.performHapticFeedback(HapticFeedbackType.ToggleOn)
+                onToggle()
+            }.animateContentSize()
+            .padding(horizontal = 10.dp),
+        Arrangement.spacedBy(4.dp),
+        Alignment.CenterVertically,
+    ) {
+        Crossfade(deg % 180 == 0, Modifier.graphicsLayer { rotationZ = spin.value }, tween(200)) { upright ->
+            Icon(
+                painterResource(if (upright) R.drawable.ic_orient_portrait else R.drawable.ic_orient_landscape),
+                if (locked) "Unlock orientation" else "Lock orientation",
+                Modifier.size(20.dp),
+                tint = ink,
+            )
+        }
+        AnimatedVisibility(locked, enter = fadeIn(tween(150)) + expandHorizontally(), exit = fadeOut(tween(150)) + shrinkHorizontally()) {
+            Icon(painterResource(R.drawable.ic_lock), null, Modifier.size(14.dp), tint = ink)
+        }
+    }
+}
+
+@Composable
+private fun DepthButton(
+    active: Boolean,
+    tracking: Boolean,
+    spin: State<Float>,
+    onToggle: () -> Unit,
+) {
+    val c = LocalParaleColors.current
+    val breathe =
+        if (active && !tracking) {
+            rememberInfiniteTransition().animateFloat(1f, 0.45f, infiniteRepeatable(tween(900), RepeatMode.Reverse))
+        } else {
+            null
+        }
+    CamButton(
+        R.drawable.ic_depth,
+        "Depth",
+        onToggle,
+        spin,
+        Modifier.graphicsLayer { alpha = breathe?.value ?: 1f },
+        if (active) c.accent else c.text,
+        if (active) c.accent.copy(alpha = 0.22f).compositeOver(Scrim) else Color.Unspecified,
+    )
 }
 
 @Composable
 private fun TargetPill(
     iconRes: Int,
+    description: String,
+    spin: State<Float>,
     modifier: Modifier,
     onClick: (() -> Unit)? = null,
 ) {
-    Box(modifier.size(44.dp).glass(CircleShape).then(onClick?.let { Modifier.clickable(onClick = it) } ?: Modifier), Alignment.Center) {
-        Icon(painterResource(iconRes), null, Modifier.size(20.dp), tint = LocalParaleColors.current.text)
+    Box(
+        modifier
+            .size(44.dp)
+            .glass(CircleShape)
+            .then(onClick?.let { Modifier.clickable(onClick = it) } ?: Modifier),
+        Alignment.Center,
+    ) {
+        Icon(painterResource(iconRes), description, Modifier.size(20.dp).graphicsLayer { rotationZ = spin.value }, tint = LocalParaleColors.current.text)
     }
 }
 
 @Composable
 private fun Shutter(
-    stability: State<Float>,
     warn: Boolean,
     recording: Boolean,
     locked: Boolean,
-    elapsedMs: Long,
+    spin: State<Float>,
     onShutter: () -> Unit,
     onVideoStart: () -> Unit,
     onVideoLock: () -> Unit,
@@ -520,66 +642,60 @@ private fun Shutter(
     var down by remember { mutableStateOf(false) }
     var holding by remember { mutableStateOf(false) }
     var target by remember { mutableIntStateOf(0) }
-    val lift by animateFloatAsState(if (holding) 1f else 0f, Press)
-    val reveal by animateFloatAsState(if (holding || locked) 1f else 0f, Press)
-    val lockScale by animateFloatAsState(if (target == 1) 1.3f else 1f, Press)
-    val cancelScale by animateFloatAsState(if (target == 2) 1.3f else 1f, Press)
-    val scale by animateFloatAsState(if (down) 0.92f else if (locked) 0.88f else 1f, Press)
-    val corner by animateDpAsState(if (locked) 18.dp else 31.dp, tween(350))
-    val fill by animateColorAsState(if (locked) c.accent else c.glass.copy(alpha = 0.16f), tween(350))
-    val core by animateColorAsState(if (recording) c.accent else Color.White.copy(alpha = 0.9f), tween(250))
-    val coreScale by animateFloatAsState(if (recording) 0.6f else 1f, Press)
+    val lockShown by animateFloatAsState(if (holding) 1f else 0f, Press)
+    val cancelShown by animateFloatAsState(if (holding || locked) 1f else 0f, Press)
+    val lockScale by animateFloatAsState(if (target == 1) 1.25f else 1f, Press)
+    val cancelScale by animateFloatAsState(if (target == -1) 1.25f else 1f, Press)
+    val scale by animateFloatAsState(if (down) 0.92f else 1f, Press)
+    val corner by animateDpAsState(if (locked) 22.dp else 36.dp, tween(350))
+    val fill by animateColorAsState(if (locked) c.accent else c.glass.copy(alpha = 0.16f).compositeOver(Scrim), tween(350))
+    val core by animateColorAsState(if (recording) c.accent else Color.White, tween(250))
+    val coreScale by animateFloatAsState(if (recording) 0.5f else 1f, Press)
     val stop by animateFloatAsState(if (locked) 1f else 0f, tween(250))
-    val ring by animateColorAsState(if (warn) c.warn else c.ok, tween(300))
-    val shape = RoundedCornerShape(corner)
+    val ring by animateColorAsState(if (warn) c.warn else Color.White.copy(alpha = 0.26f), tween(300))
 
-    Box(Modifier.size(200.dp, 76.dp), Alignment.Center) {
-        TargetPill(
-            R.drawable.ic_lock,
-            Modifier
-                .offset { IntOffset(0, -(76.dp.toPx() * lift).roundToInt()) }
-                .graphicsLayer {
-                    alpha = lift
-                    scaleX = lockScale
-                    scaleY = lockScale
-                },
-        )
+    Box(Modifier.size(232.dp, 84.dp), Alignment.Center) {
         TargetPill(
             R.drawable.ic_close,
+            "Cancel",
+            spin,
             Modifier
-                .offset { IntOffset(-(76.dp.toPx() * reveal).roundToInt(), 0) }
+                .offset { IntOffset(-(88.dp.toPx() * cancelShown).roundToInt(), 0) }
                 .graphicsLayer {
-                    alpha = reveal
+                    alpha = cancelShown
                     scaleX = cancelScale
                     scaleY = cancelScale
                 },
             if (locked) onVideoCancel else null,
         )
-        Box(
-            Modifier.size(76.dp).drawBehind {
-                val w = 2.5.dp.toPx()
-                val at = Offset(w / 2, w / 2)
-                val arc = Size(size.width - w, size.height - w)
-                drawArc(Color.White.copy(alpha = 0.12f), 0f, 360f, false, at, arc, style = Stroke(w))
-                drawArc(ring, -90f, 360f * stability.value.coerceIn(0f, 1f), false, at, arc, style = Stroke(w, cap = StrokeCap.Round))
-            },
+        TargetPill(
+            R.drawable.ic_lock,
+            "Lock",
+            spin,
+            Modifier
+                .offset { IntOffset((88.dp.toPx() * lockShown).roundToInt(), 0) }
+                .graphicsLayer {
+                    alpha = lockShown
+                    scaleX = lockScale
+                    scaleY = lockScale
+                },
         )
+        Box(Modifier.size(84.dp).drawBehind { drawCircle(ring, size.minDimension / 2 - 1.dp.toPx(), style = Stroke(2.dp.toPx())) })
         Box(
             Modifier
-                .size(62.dp)
+                .size(72.dp)
                 .graphicsLayer {
                     scaleX = scale
                     scaleY = scale
-                }.glass(shape, fill)
+                }.glass(RoundedCornerShape(corner), fill)
                 .pointerInput(locked) {
-                    val reach = 76.dp.toPx()
-                    val snap = 40.dp.toPx()
+                    val reach = 56.dp.toPx()
                     awaitEachGesture {
-                        awaitFirstDown()
+                        val start = awaitFirstDown().position
                         down = true
                         if (locked) {
                             if (waitForUpOrCancellation() != null) {
-                                haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
+                                haptic.performHapticFeedback(HapticFeedbackType.Confirm)
                                 onVideoStop()
                             }
                             down = false
@@ -598,14 +714,13 @@ private fun Shutter(
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         onVideoStart()
                         holding = true
-                        val center = Offset(size.width / 2f, size.height / 2f)
                         do {
                             val event = awaitPointerEvent()
-                            val p = event.changes.first().position - center
+                            val dx = event.changes.first().position.x - start.x
                             val next =
                                 when {
-                                    (p - Offset(0f, -reach)).getDistance() < snap -> 1
-                                    (p - Offset(-reach, 0f)).getDistance() < snap -> 2
+                                    dx < -reach -> -1
+                                    dx > reach -> 1
                                     else -> 0
                                 }
                             if (next != 0 && next != target) haptic.performHapticFeedback(HapticFeedbackType.SegmentTick)
@@ -614,7 +729,7 @@ private fun Shutter(
                         holding = false
                         when (target) {
                             1 -> onVideoLock()
-                            2 -> onVideoCancel()
+                            -1 -> onVideoCancel()
                             else -> onVideoStop()
                         }
                         target = 0
@@ -625,7 +740,7 @@ private fun Shutter(
         ) {
             Box(
                 Modifier
-                    .size(46.dp)
+                    .size(56.dp)
                     .graphicsLayer {
                         alpha = 1f - stop
                         scaleX = coreScale
@@ -635,23 +750,9 @@ private fun Shutter(
             Icon(
                 painterResource(R.drawable.ic_stop),
                 "Stop",
-                Modifier.size(24.dp).graphicsLayer { alpha = stop },
+                Modifier.size(26.dp).graphicsLayer { alpha = stop },
                 tint = c.onAccent,
             )
-        }
-        AnimatedVisibility(recording, enter = fadeIn(tween(200)), exit = fadeOut(tween(200))) {
-            Row(
-                Modifier
-                    .offset { IntOffset(0, -lerp(68.dp.toPx(), 144.dp.toPx(), lift).roundToInt()) }
-                    .height(32.dp)
-                    .glass(CircleShape)
-                    .padding(horizontal = 14.dp),
-                Arrangement.spacedBy(8.dp),
-                Alignment.CenterVertically,
-            ) {
-                PulseDot(c.accent)
-                Mono(formatClock(elapsedMs))
-            }
         }
     }
 }
@@ -722,12 +823,14 @@ private fun ExportSheet(
                     items(session.thumbnailPaths) { Thumb(it) }
                 }
             }
-            Mono(stats(session), color = LocalParaleColors.current.muted)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                stats(session).forEach { StatusChip(it) }
+            }
             when {
-                export.active -> Bar(export.bytesDone.toFloat() / export.bytesTotal.coerceAtLeast(1L))
-                export.done -> StatusChip(export.savedLabel, tone = ChipTone.Ok)
+                export is ExportProgress.Writing -> Bar(export.fraction)
+                export is ExportProgress.Saved -> StatusChip(export.label, tone = ChipTone.Ok)
                 else -> {
-                    export.error?.let { StatusChip(it, tone = ChipTone.Deny) }
+                    if (export is ExportProgress.Failed) StatusChip(export.message, tone = ChipTone.Deny)
                     GlassPillButton(
                         "Save to Files",
                         { onSave(session) },
@@ -784,4 +887,4 @@ private fun stats(s: SessionSummary) =
         s.videoCount.takeIf { it > 0 }?.let { count(it, "video") },
         s.depthCount.takeIf { it > 0 }?.let { "$it depth" },
         formatBytes(s.sizeBytes),
-    ).joinToString(" · ")
+    )

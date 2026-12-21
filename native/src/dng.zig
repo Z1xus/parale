@@ -229,7 +229,7 @@ fn jpegHeader(w: *std.Io.Writer, width: usize, height: usize, comps: u8, precisi
 }
 
 const Tiff = struct {
-    buf: [1024]u8 = undefined,
+    buf: [1024]u8 = @splat(0),
     entry: usize = 0,
     data: usize = 0,
 
@@ -290,7 +290,6 @@ fn sratio(v: f32) [2]u32 {
 
 fn exifOrientation(o: i32) u16 {
     return switch (o) {
-        1...8 => @intCast(o),
         90 => 6,
         180 => 3,
         270 => 8,
@@ -401,38 +400,21 @@ pub fn write(p: Params, out_path: [*:0]const u8) file.Error!u64 {
     const row_worst = p.width * 8 + 32;
     for (0..p.height) |y| {
         unpackRow(p.pixel_format, p.raw[y * p.row_stride ..][0..row_bytes], row);
-        if (row_worst <= out.buf.len) {
+        try out.ensure(32);
+        for (0..comps) |c| {
+            out.diffFast(row[c], first[c]);
+            first[c] = row[c];
+        }
+        if (p.pixel_format == 37 and comps == 2 and row_worst <= out.buf.len) {
             try out.ensure(row_worst);
-            for (0..comps) |c| {
-                out.diffFast(row[c], first[c]);
-                first[c] = row[c];
-            }
-            if (comps == 2) {
-                var p0 = row[0];
-                var p1 = row[1];
-                var x: usize = 2;
-                while (x + 1 < p.width) : (x += 2) {
-                    const s0 = row[x];
-                    const s1 = row[x + 1];
-                    out.diffFast(s0, p0);
-                    out.diffFast(s1, p1);
-                    p0 = s0;
-                    p1 = s1;
-                }
-            } else {
-                var p0 = row[0];
-                for (1..p.width) |x| {
-                    const s0 = row[x];
-                    out.diffFast(s0, p0);
-                    p0 = s0;
-                }
+            var x: usize = 2;
+            while (x < row.len) : (x += 2) {
+                const a = diff_lut[lut_bias + row[x] - row[x - 2]];
+                const b = diff_lut[lut_bias + row[x + 1] - row[x - 1]];
+                const nb: u5 = @truncate(b >> 26);
+                out.putFast(((a & 0xFFFF) << nb) | (b & 0xFFFF), @intCast((a >> 26) + nb));
             }
         } else {
-            for (0..comps) |c| {
-                try out.ensure(16);
-                out.diffFast(row[c], first[c]);
-                first[c] = row[c];
-            }
             for (comps..p.width) |x| {
                 try out.ensure(16);
                 out.diffFast(row[x], row[x - comps]);

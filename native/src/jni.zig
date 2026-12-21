@@ -70,6 +70,14 @@ fn positive(v: c.jint) ?usize {
     return if (v > 0) @intCast(v) else null;
 }
 
+export fn Java_us_z1x_parale_bridge_NativeBridge_imuRecordBytes(_: Env, _: c.jobject) c.jint {
+    return imu.imu_record;
+}
+
+export fn Java_us_z1x_parale_bridge_NativeBridge_envRecordBytes(_: Env, _: c.jobject) c.jint {
+    return imu.env_record;
+}
+
 export fn Java_us_z1x_parale_bridge_NativeBridge_startImuSession(env: Env, _: c.jobject, imu_path: c.jstring, env_path: c.jstring, max_rate_hz: c.jint, use_direct: c.jboolean, record_mag: c.jboolean, record_baro: c.jboolean) c.jlong {
     const a = Utf.get(env, imu_path) orelse return 0;
     defer a.release();

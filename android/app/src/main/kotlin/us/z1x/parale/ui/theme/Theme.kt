@@ -25,6 +25,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -107,6 +108,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
@@ -141,7 +143,6 @@ data class ParaleColors(
     val text: Color,
     val muted: Color,
     val dim: Color,
-    val rim: Color,
     val tile: Color,
     val tile2: Color,
     val tile3: Color,
@@ -191,7 +192,7 @@ private val ParaleType =
         )
     }
 
-private val Rim =
+val GlassRim: Brush =
     object : ShaderBrush() {
         override fun createShader(size: Size): Shader {
             val d = (size.width + size.height) / 4
@@ -373,9 +374,10 @@ fun ParaleTheme(
     content: @Composable () -> Unit,
 ) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val (colors, scheme) =
-        remember(dynamic, context) {
-            fun res(id: Int) = Color(context.getColor(id))
+        remember(dynamic, context, resources) {
+            fun res(id: Int) = Color(resources.getColor(id, context.theme))
             val palette =
                 ParaleColors(
                     accent = res(R.color.palette_accent),
@@ -386,7 +388,6 @@ fun ParaleTheme(
                     text = res(R.color.palette_text),
                     muted = res(R.color.palette_muted),
                     dim = res(R.color.palette_dim),
-                    rim = res(R.color.palette_rim),
                     tile = res(R.color.palette_tile),
                     tile2 = res(R.color.palette_tile_2),
                     tile3 = res(R.color.palette_tile_3),
@@ -410,7 +411,6 @@ fun ParaleTheme(
                         text = onSurface,
                         muted = onSurfaceVariant,
                         dim = outline,
-                        rim = tertiaryContainer,
                         tile = surfaceContainer,
                         tile2 = surfaceContainerHigh,
                         tile3 = surfaceContainerHighest,
@@ -511,7 +511,7 @@ fun GlassCard(
             .lens(shape)
             .background(fill)
             .innerShadow(shape, Glow)
-            .border(1.dp, Rim, shape),
+            .border(1.dp, GlassRim, shape),
     ) {
         CompositionLocalProvider(LocalBackdropLayer provides null) { content() }
     }
@@ -545,7 +545,7 @@ private fun Pressable(
             .then(if (glass) Modifier.lens(CircleShape) else Modifier)
             .background(color)
             .then(if (glass) Modifier.innerShadow(CircleShape, Glow) else Modifier)
-            .border(1.dp, Rim, CircleShape)
+            .border(1.dp, GlassRim, CircleShape)
             .clickable(source, null, enabled, role = Role.Button) {
                 haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
                 onClick()
@@ -707,6 +707,7 @@ fun GroupedItem(
     index: Int,
     count: Int,
     onClick: (() -> Unit)? = null,
+    onLongClick: (() -> Unit)? = null,
     color: Color = LocalParaleColors.current.tile,
     content: @Composable RowScope.() -> Unit,
 ) {
@@ -720,24 +721,13 @@ fun GroupedItem(
             .clip(shape)
             .background(color)
             .innerShadow(shape, TopLight)
-            .then(onClick?.let { Modifier.clickable(onClick = it) } ?: Modifier)
+            .then(onClick?.let { Modifier.combinedClickable(onLongClick = onLongClick, onClick = it) } ?: Modifier)
             .heightIn(min = 68.dp)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         CompositionLocalProvider(LocalBackdropLayer provides null) { content() }
-    }
-}
-
-@Composable
-fun ServiceIcon(
-    iconRes: Int,
-    tint: Color = LocalParaleColors.current.muted,
-    size: Dp = 40.dp,
-) {
-    Box(Modifier.size(size).background(LocalParaleColors.current.tile2, RoundedCornerShape(size * 0.35f)), contentAlignment = Alignment.Center) {
-        Icon(painterResource(iconRes), null, Modifier.size(size * 0.475f), tint = tint)
     }
 }
 
@@ -942,7 +932,7 @@ fun ToastBanner(
                 .clip(CircleShape)
                 .lens(CircleShape)
                 .background(c.glass.copy(alpha = 0.18f).compositeOver(c.tile.copy(alpha = 0.94f)))
-                .border(1.dp, Rim, CircleShape)
+                .border(1.dp, GlassRim, CircleShape)
                 .padding(start = 16.dp, end = 20.dp, top = 12.dp, bottom = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,

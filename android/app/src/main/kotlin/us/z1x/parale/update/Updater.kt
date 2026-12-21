@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
+import androidx.core.content.edit
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -33,94 +34,99 @@ private class Release(
 )
 
 object Updater {
-    private val lock = Any()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val latest = "https://api.github.com/repos/${BuildConfig.GITHUB_REPO}/releases/latest"
-    internal val mutable = MutableStateFlow(UpdateState.IDLE)
+    private val mutable = MutableStateFlow<UpdateState>(UpdateState.Idle)
 
     val state: StateFlow<UpdateState> = mutable.asStateFlow()
-    val visible = MutableStateFlow(false)
 
-    fun check(context: Context) {
-        val app = context.applicationContext
-        if (app.getSharedPreferences("settings", Context.MODE_PRIVATE).getBoolean("autoUpdates", true)) scope.launch { run(app, false) }
+    @Volatile private var visible = false
+
+    fun opened(context: Context, automatic: Boolean) {
+        visible = true
+        if (automatic) check(context.applicationContext, false)
     }
 
-    fun now(
-        context: Context,
-        asked: Boolean = true,
-    ) {
-        val app = context.applicationContext
-        prefs(app).edit().remove("checked").remove("skip").remove("asked").remove("etag").apply()
-        if (asked) mutable.value = UpdateState.CHECKING
-        scope.launch { run(app, asked) }
-    }
+    fun now(context: Context) = check(context.applicationContext, true)
 
     fun closed(context: Context) {
+        visible = false
+        installStaged(context)
+    }
+
+    private fun installStaged(context: Context) {
         val app = context.applicationContext
         scope.launch {
+            if (visible || mutable.value != UpdateState.Staged) return@launch
+            if (!mutable.compareAndSet(UpdateState.Staged, UpdateState.Downloading)) return@launch
             try {
-                synchronized(lock) {
-                    val file = File(app.cacheDir, "update.apk")
-                    if (!visible.value && silent(app) && newer(app, file)) install(app, file)
-                }
+                install(app, File(app.cacheDir, "update.apk"))
             } catch (_: Exception) {
+                mutable.value = UpdateState.Failed
             }
         }
     }
 
-    fun skip(context: Context) {
+    private fun skip(context: Context) {
         File(context.cacheDir, "update.apk").delete()
         val prefs = prefs(context)
-        prefs.edit().putString("skip", prefs.getString("key", "")).apply()
+        prefs.edit { putString("skip", prefs.getString("key", "")) }
     }
 
-    private fun run(
-        context: Context,
-        asked: Boolean,
-    ) {
-        if (asked) mutable.value = UpdateState.CHECKING
-        val result =
+    private fun check(app: Context, asked: Boolean) {
+        val current = mutable.value
+        if (current == UpdateState.Checking || current == UpdateState.Downloading || current is UpdateState.Installing) return
+        if (!mutable.compareAndSet(current, UpdateState.Checking)) return
+        scope.launch {
             try {
-                synchronized(lock) { fetch(context, asked) }
+                if (asked) prefs(app).edit { remove("checked").remove("skip").remove("asked").remove("etag") }
+                val result = fetch(app, asked)
+                if (result != null) {
+                    mutable.value = if (!asked && result == UpdateState.UpToDate) UpdateState.Idle else result
+                    if (result == UpdateState.Staged && !visible) installStaged(app)
+                }
             } catch (_: Exception) {
-                UpdateState.FAILED
+                mutable.value = if (asked) UpdateState.Failed else UpdateState.Idle
             }
-        if (asked) mutable.value = result
+        }
     }
 
     private fun fetch(
         context: Context,
         asked: Boolean,
-    ): UpdateState {
+    ): UpdateState? {
         val file = File(context.cacheDir, "update.apk")
         val prefs = prefs(context)
         val now = System.currentTimeMillis()
-        val visible = visible.value
         if (!newer(context, file)) {
             file.delete()
-            if (now - prefs.getLong("checked", 0) < HOUR) return UpdateState.UP_TO_DATE
-            prefs.edit().putLong("checked", now).apply()
-            val release = release(prefs) ?: return UpdateState.UP_TO_DATE
+            if (now - prefs.getLong("checked", 0) < HOUR) return UpdateState.UpToDate
+            prefs.edit { putLong("checked", now) }
+            val release = release(prefs) ?: return UpdateState.UpToDate
             if (release.url == null || release.key == prefs.getString("skip", "") || (release.sha256 != null && release.sha256 == sha256(File(context.applicationInfo.sourceDir)))) {
-                prefs.edit().putString("etag", release.etag).apply()
-                return UpdateState.UP_TO_DATE
+                prefs.edit { putString("etag", release.etag) }
+                return UpdateState.UpToDate
             }
-            mutable.compareAndSet(UpdateState.CHECKING, UpdateState.DOWNLOADING)
-            download(file, release.url, release.sha256)
-            prefs.edit().putString("etag", release.etag).putString("key", release.key).apply()
+            mutable.compareAndSet(UpdateState.Checking, UpdateState.Downloading)
+            val part = File(context.cacheDir, "update.apk.part")
+            download(part, release.url, release.sha256)
+            if (!part.renameTo(file)) {
+                part.delete()
+                throw IOException()
+            }
+            prefs.edit { putString("etag", release.etag).putString("key", release.key) }
             if (!newer(context, file)) {
                 skip(context)
-                return UpdateState.UP_TO_DATE
+                return UpdateState.UpToDate
             }
         } else if (visible && now - prefs.getLong("asked", 0) < HOUR) {
-            return UpdateState.IDLE
+            return UpdateState.Idle
         }
-        if (visible && !asked && silent(context)) return UpdateState.IDLE
-        if (visible) prefs.edit().putLong("asked", now).apply()
-        mutable.compareAndSet(UpdateState.CHECKING, UpdateState.DOWNLOADING)
+        if (visible && !asked && silent(context)) return UpdateState.Staged
+        if (visible) prefs.edit { putLong("asked", now) }
+        mutable.compareAndSet(UpdateState.Checking, UpdateState.Downloading)
         install(context, file)
-        return UpdateState.DOWNLOADING
+        return null
     }
 
     private fun release(prefs: SharedPreferences): Release? {
@@ -217,6 +223,7 @@ object Updater {
                     session.fsync(out)
                 }
                 val done = Intent(context, UpdateInstalledReceiver::class.java)
+                mutable.value = UpdateState.Installing(id)
                 session.commit(PendingIntent.getBroadcast(context, id, done, PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT).intentSender)
             }
         } catch (e: Exception) {
@@ -224,34 +231,32 @@ object Updater {
             throw e
         }
     }
-}
 
-class UpdateInstalledReceiver : BroadcastReceiver() {
-    override fun onReceive(
-        context: Context,
-        intent: Intent,
-    ) {
+    fun received(context: Context, intent: Intent) {
+        val id = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1)
+        if (id < 0) return
+        val current = mutable.value
+        if (current != UpdateState.Idle && current != UpdateState.Installing(id)) return
         when (intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
-            PackageInstaller.STATUS_SUCCESS -> Unit
-            PackageInstaller.STATUS_FAILURE_ABORTED -> Updater.mutable.compareAndSet(UpdateState.DOWNLOADING, UpdateState.IDLE)
+            PackageInstaller.STATUS_SUCCESS, PackageInstaller.STATUS_FAILURE_ABORTED -> mutable.value = UpdateState.Idle
+
             PackageInstaller.STATUS_PENDING_USER_ACTION -> {
-                if (!Updater.visible.value) {
-                    Updater.mutable.compareAndSet(UpdateState.DOWNLOADING, UpdateState.IDLE)
-                    return context.packageManager.packageInstaller.abandonSession(intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1))
-                }
                 val confirm = intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
-                if (confirm == null) {
-                    Updater.mutable.value = UpdateState.IDLE
-                    return
-                }
-                context.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                if (visible && confirm != null && runCatching { context.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess) return
+                runCatching { context.packageManager.packageInstaller.abandonSession(id) }
+                mutable.value = UpdateState.Idle
             }
+
             else -> {
-                Updater.mutable.compareAndSet(UpdateState.DOWNLOADING, UpdateState.FAILED)
-                Updater.skip(context)
+                skip(context)
+                mutable.value = UpdateState.Failed
             }
         }
     }
+}
+
+class UpdateInstalledReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) = Updater.received(context, intent)
 }
 
 class UpdateReplacedReceiver : BroadcastReceiver() {

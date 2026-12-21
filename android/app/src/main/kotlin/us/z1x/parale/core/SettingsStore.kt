@@ -2,6 +2,7 @@ package us.z1x.parale.core
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.core.content.edit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,8 +22,7 @@ class SettingsStore(context: Context) {
     }
 }
 
-private inline fun <reified T : Enum<T>> SharedPreferences.enum(key: String, default: T): T =
-    getString(key, null)?.let { name -> enumValues<T>().firstOrNull { it.name == name } } ?: default
+private inline fun <reified T : Enum<T>> SharedPreferences.enum(key: String, default: T): T = getString(key, null)?.let { name -> enumValues<T>().firstOrNull { it.name == name } } ?: default
 
 private fun SharedPreferences.read(): SettingsState {
     val d = SettingsState()
@@ -51,27 +51,26 @@ private fun SharedPreferences.read(): SettingsState {
     )
 }
 
-private fun SharedPreferences.write(s: SettingsState) =
-    edit()
-        .putString("photoFormat", s.photoFormat.name)
-        .putBoolean("maxResolution", s.maxResolution)
-        .putBoolean("losslessRaw", s.losslessRaw)
-        .putString("videoRes", s.videoRes.name)
-        .putString("videoFps", s.videoFps.name)
-        .putBoolean("shortGop", s.shortGop)
-        .putString("previewSize", s.previewSize.name)
-        .putBoolean("lockExposureOnSweep", s.lockExposureOnSweep)
-        .putBoolean("volumeShutter", s.volumeShutter)
-        .putString("imuRate", s.imuRate.name)
-        .putBoolean("recordMag", s.recordMag)
-        .putBoolean("recordBaro", s.recordBaro)
-        .putBoolean("recordSpectral", s.recordSpectral)
-        .putBoolean("blurGate", s.blurGate)
-        .putBoolean("arCoreEnabled", s.arCoreEnabled)
-        .putString("exportTreeUri", s.exportTreeUri)
-        .putBoolean("autoSaveOnFinish", s.autoSaveOnFinish)
-        .putBoolean("keepLocalAfterExport", s.keepLocalAfterExport)
-        .putBoolean("dynamicTheme", s.dynamicTheme)
-        .putBoolean("ambientGlow", s.ambientGlow)
-        .putBoolean("autoUpdates", s.autoUpdates)
-        .apply()
+private fun SharedPreferences.write(s: SettingsState) = edit {
+    putString("photoFormat", s.photoFormat.name)
+    putBoolean("maxResolution", s.maxResolution)
+    putBoolean("losslessRaw", s.losslessRaw)
+    putString("videoRes", s.videoRes.name)
+    putString("videoFps", s.videoFps.name)
+    putBoolean("shortGop", s.shortGop)
+    putString("previewSize", s.previewSize.name)
+    putBoolean("lockExposureOnSweep", s.lockExposureOnSweep)
+    putBoolean("volumeShutter", s.volumeShutter)
+    putString("imuRate", s.imuRate.name)
+    putBoolean("recordMag", s.recordMag)
+    putBoolean("recordBaro", s.recordBaro)
+    putBoolean("recordSpectral", s.recordSpectral)
+    putBoolean("blurGate", s.blurGate)
+    putBoolean("arCoreEnabled", s.arCoreEnabled)
+    putString("exportTreeUri", s.exportTreeUri)
+    putBoolean("autoSaveOnFinish", s.autoSaveOnFinish)
+    putBoolean("keepLocalAfterExport", s.keepLocalAfterExport)
+    putBoolean("dynamicTheme", s.dynamicTheme)
+    putBoolean("ambientGlow", s.ambientGlow)
+    putBoolean("autoUpdates", s.autoUpdates)
+}

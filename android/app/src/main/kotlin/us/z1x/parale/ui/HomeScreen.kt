@@ -25,6 +25,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -35,9 +36,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.innerShadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -47,9 +50,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import java.time.Instant
 import java.time.ZoneId
@@ -59,7 +60,8 @@ import us.z1x.parale.core.ExportProgress
 import us.z1x.parale.core.SessionSummary
 import us.z1x.parale.ui.theme.*
 
-private val stamp = DateTimeFormatter.ofPattern("MMM d · HH:mm")
+private val day = DateTimeFormatter.ofPattern("MMM d")
+private val hour = DateTimeFormatter.ofPattern("HH:mm")
 
 @Composable
 fun HomeScreen(
@@ -81,33 +83,15 @@ fun HomeScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Text(
-                    "parale",
-                    color = colors.text,
-                    fontFamily = ParaleSans,
-                    fontSize = 22.sp,
-                    lineHeight = 27.sp,
-                    fontWeight = FontWeight.Medium,
-                    letterSpacing = (-0.025).em,
-                )
+                Text("parale", color = colors.text, style = MaterialTheme.typography.titleLarge)
                 GlassIconButton(R.drawable.ic_settings, "Settings", onOpenSettings)
             }
-            AnimatedVisibility(export.active || export.done || export.error != null) {
+            AnimatedVisibility(export != ExportProgress.Idle) {
                 ExportBanner(export)
             }
             if (sessions.isEmpty()) {
-                Column(
-                    Modifier.weight(1f).fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Box(
-                        Modifier.size(96.dp).clip(CircleShape).lens(CircleShape).border(1.dp, colors.rim, CircleShape),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(painterResource(R.drawable.ic_camera), null, Modifier.size(32.dp), tint = colors.dim)
-                    }
-                    Text("No captures", color = colors.dim, fontFamily = ParaleSans, fontSize = 15.sp)
+                Box(Modifier.weight(1f).fillMaxWidth().padding(bottom = 112.dp), contentAlignment = Alignment.Center) {
+                    Text("No captures", color = colors.dim, style = MaterialTheme.typography.bodyLarge)
                 }
             } else {
                 LazyColumn(
@@ -135,7 +119,6 @@ fun HomeScreen(
 @Composable
 private fun ExportBanner(export: ExportProgress) {
     val colors = LocalParaleColors.current
-    val fraction = if (export.bytesTotal > 0) (export.bytesDone.toFloat() / export.bytesTotal).coerceIn(0f, 1f) else 0f
     GlassCard(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 12.dp)) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
@@ -143,13 +126,13 @@ private fun ExportBanner(export: ExportProgress) {
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             when {
-                export.error != null -> StatusChip("Export failed", tone = ChipTone.Deny)
-                export.done -> StatusChip(export.savedLabel.ifEmpty { "Saved" }, tone = ChipTone.Ok)
-                else -> {
+                export is ExportProgress.Failed -> StatusChip("Export failed", tone = ChipTone.Deny)
+                export is ExportProgress.Saved -> StatusChip(export.label.ifEmpty { "Saved" }, tone = ChipTone.Ok)
+                export is ExportProgress.Writing -> {
                     Icon(painterResource(R.drawable.ic_download), null, Modifier.size(20.dp), tint = colors.accent)
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Box(Modifier.fillMaxWidth().height(3.dp).clip(CircleShape).background(colors.track)) {
-                            Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(colors.accent))
+                            Box(Modifier.fillMaxWidth(export.fraction).fillMaxHeight().background(colors.accent))
                         }
                         Text(
                             "${formatBytes(export.bytesDone)} / ${formatBytes(export.bytesTotal)}",
@@ -175,17 +158,7 @@ private fun SessionCard(
 ) {
     val colors = LocalParaleColors.current
     var deleting by remember { mutableStateOf(false) }
-    val stats =
-        buildList {
-            add("${session.photoCount}")
-            if (session.videoCount > 0) add("${session.videoCount}v")
-            if (session.depthCount > 0) add("${session.depthCount}d")
-            add(formatBytes(session.sizeBytes))
-        }.joinToString(" · ")
-    val time =
-        remember(session.createdEpochMs) {
-            Instant.ofEpochMilli(session.createdEpochMs).atZone(ZoneId.systemDefault()).format(stamp)
-        }
+    val at = remember(session.createdEpochMs) { Instant.ofEpochMilli(session.createdEpochMs).atZone(ZoneId.systemDefault()) }
     GlassCard(modifier.fillMaxWidth()) {
         Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (session.thumbnailPaths.isNotEmpty()) {
@@ -194,21 +167,23 @@ private fun SessionCard(
                 }
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(stats, color = colors.text, fontFamily = ParaleMono, fontSize = 15.sp)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Metric(R.drawable.ic_camera, "${session.photoCount}")
+                        if (session.videoCount > 0) Metric(R.drawable.ic_video, "${session.videoCount}")
+                        if (session.depthCount > 0) Metric(R.drawable.ic_depth, "${session.depthCount}")
+                        Text(formatBytes(session.sizeBytes), color = colors.text, fontFamily = ParaleMono, fontSize = 14.sp, maxLines = 1)
                         if (session.exportedUri != null) {
-                            Icon(painterResource(R.drawable.ic_check), null, Modifier.size(14.dp), tint = colors.ok)
+                            Icon(painterResource(R.drawable.ic_check), "Saved", Modifier.size(14.dp), tint = colors.ok)
                         }
                     }
-                    Text(
-                        if (session.durationMs > 0) "$time · ${formatClock(session.durationMs)}" else time,
-                        color = colors.dim,
-                        fontFamily = ParaleMono,
-                        fontSize = 12.sp,
-                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        listOfNotNull(at.format(day), at.format(hour), session.durationMs.takeIf { it > 0 }?.let(::formatClock)).forEach {
+                            Text(it, color = colors.dim, fontFamily = ParaleMono, fontSize = 12.sp, maxLines = 1)
+                        }
+                    }
                     if (session.incomplete) {
-                        StatusChip("Incomplete", Modifier.padding(top = 6.dp), tone = ChipTone.Warn, leadingDot = true)
+                        StatusChip("Incomplete", Modifier.padding(top = 2.dp), tone = ChipTone.Warn, leadingDot = true)
                     }
                 }
                 if (session.incomplete) {
@@ -233,6 +208,18 @@ private fun SessionCard(
             },
             onDismiss = { deleting = false },
         )
+    }
+}
+
+@Composable
+private fun Metric(
+    iconRes: Int,
+    text: String,
+) {
+    val colors = LocalParaleColors.current
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        Icon(painterResource(iconRes), null, Modifier.size(15.dp), tint = colors.muted)
+        Text(text, color = colors.text, fontFamily = ParaleMono, fontSize = 14.sp, maxLines = 1)
     }
 }
 
@@ -266,7 +253,8 @@ private fun CaptureOrb(
             .pressFx(true)
             .lens(CircleShape)
             .background(colors.glass.copy(alpha = 0.24f))
-            .border(1.dp, colors.rim, CircleShape)
+            .innerShadow(CircleShape, Shadow(16.dp, Color.White.copy(alpha = 0.05f)))
+            .border(1.dp, GlassRim, CircleShape)
             .semantics {
                 role = Role.Button
                 onClick {

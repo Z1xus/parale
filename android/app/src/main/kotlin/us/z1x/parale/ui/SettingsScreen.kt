@@ -6,13 +6,10 @@ import android.provider.DocumentsContract
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.animateContentSize
-import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -25,17 +22,14 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.em
-import androidx.compose.ui.unit.sp
 import us.z1x.parale.BuildConfig
 import us.z1x.parale.R
 import us.z1x.parale.core.ImuRateMode
@@ -60,6 +54,7 @@ fun SettingsScreen(
     BackHandler(onBack = onBack)
     val context = LocalContext.current
     val colors = LocalParaleColors.current
+    val links = LocalUriHandler.current
     val picker =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
             if (uri != null) {
@@ -85,20 +80,16 @@ fun SettingsScreen(
         Row(
             Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             GlassIconButton(R.drawable.ic_back, "Back", onBack)
             Text(
                 "Settings",
                 Modifier.weight(1f),
                 color = colors.text,
-                fontFamily = ParaleSans,
-                fontSize = 22.sp,
-                lineHeight = 27.sp,
-                fontWeight = FontWeight.Medium,
-                letterSpacing = (-0.025).em,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.titleLarge,
             )
         }
         Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
@@ -138,20 +129,10 @@ fun SettingsScreen(
             }
 
             SectionHeading("Archive")
-            Box(
-                Modifier.combinedClickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onLongClick = if (custom) resetFolder else null,
-                    onClick = { picker.launch(null) },
-                ),
-            ) {
-                GroupedItem(0, 3) {
-                    ServiceIcon(R.drawable.ic_folder)
-                    ItemLabel("Save to", folder, supportingMono = true)
-                    if (custom) GlassIconButton(R.drawable.ic_close, "Reset folder", resetFolder, compact = true)
-                    Icon(painterResource(R.drawable.ic_chevron), null, Modifier.size(20.dp), tint = colors.dim)
-                }
+            GroupedItem(0, 3, onClick = { picker.launch(null) }, onLongClick = if (custom) resetFolder else null) {
+                ItemLabel("Save to", folder, supportingMono = true)
+                if (custom) GlassIconButton(R.drawable.ic_close, "Reset folder", resetFolder, compact = true)
+                Icon(painterResource(R.drawable.ic_chevron), null, Modifier.size(20.dp), tint = colors.dim)
             }
             Toggle(1, 3, "Auto-save after finish", settings.autoSaveOnFinish) { v -> onChange { it.copy(autoSaveOnFinish = v) } }
             Toggle(2, 3, "Keep copy on phone", settings.keepLocalAfterExport) { v -> onChange { it.copy(keepLocalAfterExport = v) } }
@@ -160,49 +141,35 @@ fun SettingsScreen(
             Toggle(0, 2, "Material You", settings.dynamicTheme) { v -> onChange { it.copy(dynamicTheme = v) } }
             Toggle(1, 2, "Ambient glow", settings.ambientGlow) { v -> onChange { it.copy(ambientGlow = v) } }
 
-            SectionHeading("Updates")
-            SwitchItem(0, 2, settings.autoUpdates, { v -> onChange { it.copy(autoUpdates = v) } }) {
-                ServiceIcon(R.drawable.ic_update)
-                ItemLabel("Automatic updates")
-            }
-            GroupedItem(1, 2) {
-                ServiceIcon(R.drawable.ic_download)
+            SectionHeading("About")
+            Toggle(0, 3, "Automatic updates", settings.autoUpdates) { v -> onChange { it.copy(autoUpdates = v) } }
+            GroupedItem(1, 3) {
                 val status =
                     when (update) {
-                        UpdateState.UP_TO_DATE -> "Up to date" to ChipTone.Ok
-                        UpdateState.DOWNLOADING -> "Updating…" to ChipTone.Warn
-                        UpdateState.FAILED -> "Check failed" to ChipTone.Deny
+                        UpdateState.UpToDate -> "Up to date" to ChipTone.Ok
+                        UpdateState.Downloading, is UpdateState.Installing -> "Updating…" to ChipTone.Warn
+                        UpdateState.Failed -> "Check failed" to ChipTone.Deny
                         else -> null
                     }
-                Column(Modifier.weight(1f).animateContentSize()) {
-                    Text("Version", color = colors.text, style = MaterialTheme.typography.bodyLarge)
-                    Text(
-                        BuildConfig.VERSION_NAME,
-                        color = colors.dim,
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontFamily = ParaleMono,
-                    )
-                    status?.let { (text, tone) ->
-                        StatusChip(text, Modifier.padding(top = 6.dp), tone = tone, pulse = update == UpdateState.DOWNLOADING)
-                    }
-                }
+                ItemLabel(
+                    "Version",
+                    BuildConfig.VERSION_NAME,
+                    supportingMono = true,
+                    chip = status?.let { (text, tone) -> { StatusChip(text, tone = tone, leadingDot = true, pulse = update.updating) } },
+                )
                 GlassPillButton(
-                    text = if (update == UpdateState.CHECKING) "Checking…" else "Check now",
+                    text = if (update == UpdateState.Checking) "Checking…" else "Check now",
                     onClick = onCheckUpdates,
                     style = PillStyle.Tonal,
-                    enabled = update != UpdateState.CHECKING && update != UpdateState.DOWNLOADING,
+                    enabled = update != UpdateState.Checking && !update.updating,
                     compact = true,
                 )
             }
-
-            Column(
-                Modifier.fillMaxWidth().padding(top = 32.dp, bottom = 24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                Text("Made by z1xus", color = colors.dim, fontFamily = ParaleSans, fontSize = 13.sp, textAlign = TextAlign.Center)
-                Text("v${BuildConfig.VERSION_NAME}", color = colors.dim, fontFamily = ParaleMono, fontSize = 11.sp)
+            GroupedItem(2, 3, onClick = { links.openUri("https://z1x.us") }) {
+                ItemLabel("Made by z1xus", "z1x.us", supportingMono = true)
+                Icon(painterResource(R.drawable.ic_chevron), null, Modifier.size(20.dp), tint = colors.dim)
             }
+            Spacer(Modifier.height(24.dp))
         }
     }
 }
@@ -232,7 +199,7 @@ private fun Choice(
 ) {
     GroupedItem(index, count) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(label, color = LocalParaleColors.current.text, style = MaterialTheme.typography.bodyLarge)
+            Text(label, color = LocalParaleColors.current.text, style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium))
             SegmentedControl(options, selected, onSelect, Modifier.fillMaxWidth())
         }
     }

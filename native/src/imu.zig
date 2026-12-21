@@ -30,8 +30,11 @@ const queue_ident = 1;
 const ring_events = 4096;
 const direct_poll_ms = 4;
 const queue_poll_ms = 8;
-const imu_record = 32;
-const env_record = 24;
+const ImuRecord = extern struct { timestamp: i64, accel: [3]f32, gyro: [3]f32 };
+const EnvRecord = extern struct { timestamp: i64, kind: u8, padding: [3]u8 = @splat(0), values: [3]f32 };
+pub const imu_record = @sizeOf(ImuRecord);
+pub const env_record = @sizeOf(EnvRecord);
+const Phase = enum(u8) { starting, streaming, stopping, failed };
 const gravity_tau_s = 0.25;
 const still_gyro = 0.08;
 const still_accel = 0.25;
@@ -51,17 +54,17 @@ pub const Session = struct {
     imu_fd: c_int,
     env_fd: c_int,
     thread: std.Thread = undefined,
-    running: std.atomic.Value(bool) = .init(true),
+    phase: std.atomic.Value(Phase) = .init(.starting),
+    started: std.c.sem_t = undefined,
     looper: std.atomic.Value(?*c.ALooper) = .init(null),
     live: [8]std.atomic.Value(u32) = [_]std.atomic.Value(u32){.init(0)} ** 8,
-    ready: std.atomic.Value(bool) = .init(false),
+    revision: std.atomic.Value(u32) = .init(0),
     imu_bytes: std.atomic.Value(u64) = .init(0),
     imu_samples: u64 = 0,
     env_samples: u64 = 0,
     dropped: u64 = 0,
     write_failed: bool = false,
     accel_v: [3]f32 = .{ 0, 0, 0 },
-    has_accel: bool = false,
     gravity: [3]f32 = .{ 0, 0, 0 },
     last_accel_t: i64 = 0,
     last_gyro_t: i64 = 0,
@@ -73,14 +76,18 @@ pub const Session = struct {
     events: [64]Event = undefined,
 
     fn setLive(s: *Session, i: usize, v: f32) void {
-        s.live[i].store(@bitCast(v), .monotonic);
+        s.live[i].store(@bitCast(v), .release);
     }
 
     fn flushImu(s: *Session) void {
         if (!s.write_failed) file.writeAll(s.imu_fd, s.imu_buf[0..s.imu_len]) catch {
             s.write_failed = true;
         };
-        if (s.write_failed) s.dropped += s.imu_len / imu_record;
+        if (s.write_failed) {
+            const lost = s.imu_len / imu_record;
+            s.dropped += lost;
+            s.imu_samples -= lost;
+        }
         s.imu_len = 0;
     }
 
@@ -88,18 +95,21 @@ pub const Session = struct {
         if (!s.write_failed) file.writeAll(s.env_fd, s.env_buf[0..s.env_len]) catch {
             s.write_failed = true;
         };
+        if (s.write_failed) {
+            const lost = s.env_len / env_record;
+            s.dropped += lost;
+            s.env_samples -= lost;
+        }
         s.env_len = 0;
     }
 
     fn onAccel(s: *Session, t: i64, v: [3]f32) void {
-        const dt: f32 = if (s.has_accel and t > s.last_accel_t) @floatCast(@as(f64, @floatFromInt(t - s.last_accel_t)) * 1e-9) else 0;
-        const alpha: f32 = if (s.has_accel) dt / (gravity_tau_s + dt) else 1;
+        const dt: f32 = if (s.last_accel_t != 0 and t > s.last_accel_t) @floatCast(@as(f64, @floatFromInt(t - s.last_accel_t)) * 1e-9) else 0;
+        const alpha: f32 = if (s.last_accel_t != 0) dt / (gravity_tau_s + dt) else 1;
         for (0..3) |i| {
             s.gravity[i] += alpha * (v[i] - s.gravity[i]);
-            s.setLive(i, s.gravity[i]);
         }
         s.accel_v = v;
-        s.has_accel = true;
         s.last_accel_t = t;
     }
 
@@ -113,19 +123,20 @@ pub const Session = struct {
         const a = s.accel_v;
         const norm = @sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
         var stationary = false;
-        if (s.has_accel and speed < still_gyro and @abs(norm - standard_gravity) < still_accel) {
+        if (s.last_accel_t != 0 and speed < still_gyro and @abs(norm - standard_gravity) < still_accel) {
             if (s.still_since < 0) s.still_since = t;
             stationary = t - s.still_since >= still_ns;
         } else s.still_since = -1;
-        for (0..3) |i| s.setLive(3 + i, w[i]);
+        if (s.last_accel_t == 0) return;
+        _ = s.revision.fetchAdd(1, .acq_rel);
+        for (s.gravity ++ w, 0..) |v, i| s.setLive(i, v);
         s.setLive(6, speed);
         s.setLive(7, if (stationary) 1 else 0);
-        s.ready.store(true, .release);
-        if (!s.has_accel) return;
+        _ = s.revision.fetchAdd(1, .release);
         if (s.imu_len + imu_record > s.imu_buf.len) s.flushImu();
         const r = s.imu_buf[s.imu_len..][0..imu_record];
-        std.mem.writeInt(i64, r[0..8], t, .little);
-        for (a ++ w, 0..) |f, i| std.mem.writeInt(u32, r[8 + i * 4 ..][0..4], @bitCast(f), .little);
+        const sample = ImuRecord{ .timestamp = t, .accel = a, .gyro = w };
+        @memcpy(r, std.mem.asBytes(&sample));
         s.imu_len += imu_record;
         s.imu_samples += 1;
         s.imu_bytes.store(s.imu_samples * imu_record, .monotonic);
@@ -134,9 +145,8 @@ pub const Session = struct {
     fn onEnv(s: *Session, t: i64, kind: u8, v: [3]f32) void {
         if (s.env_len + env_record > s.env_buf.len) s.flushEnv();
         const r = s.env_buf[s.env_len..][0..env_record];
-        std.mem.writeInt(i64, r[0..8], t, .little);
-        r[8..12].* = .{ kind, 0, 0, 0 };
-        for (v, 0..) |f, i| std.mem.writeInt(u32, r[12 + i * 4 ..][0..4], @bitCast(f), .little);
+        const sample = EnvRecord{ .timestamp = t, .kind = kind, .values = v };
+        @memcpy(r, std.mem.asBytes(&sample));
         s.env_len += env_record;
         s.env_samples += 1;
     }
@@ -212,7 +222,7 @@ const Direct = struct {
             return null;
         }
         d.base = @ptrCast(@alignCast(addr.?));
-        while (rate >= c.ASENSOR_DIRECT_RATE_FAST) : (rate -= 1) {
+        while (rate >= c.ASENSOR_DIRECT_RATE_FAST and directNominalHz(rate) >= q_hz) : (rate -= 1) {
             if (c.ASensorManager_configureDirectReport(s.manager, s.accel, channel, rate) > 0 and
                 c.ASensorManager_configureDirectReport(s.manager, s.gyro, channel, rate) > 0) return d;
             _ = c.ASensorManager_configureDirectReport(s.manager, s.accel, channel, c.ASENSOR_DIRECT_RATE_STOP);
@@ -232,6 +242,7 @@ const Direct = struct {
                 s.dropped += @intCast(gap);
             }
             const copy = e.*;
+            if (@atomicLoad(i32, &e.counter, .acquire) != copy.counter or @as(u32, @bitCast(copy.counter)) != counter) continue;
             d.expect = counter +% 1;
             if (d.expect == 0) d.expect = 1;
             d.pos = (d.pos + 1) % ring_events;
@@ -274,6 +285,10 @@ fn log(text: [*:0]const u8) void {
 fn run(s: *Session) void {
     _ = setpriority(0, @intCast(gettid()), -19);
     _ = std.c.pthread_setname_np(std.c.pthread_self(), "parale-imu");
+    defer if (s.phase.load(.acquire) == .starting) {
+        s.phase.store(.failed, .release);
+        _ = std.c.sem_post(&s.started);
+    };
     const looper = c.ALooper_prepare(0) orelse return;
     c.ALooper_acquire(looper);
     s.looper.store(looper, .seq_cst);
@@ -282,6 +297,7 @@ fn run(s: *Session) void {
     ctx.queue = queue;
     defer _ = c.ASensorManager_destroyEventQueue(s.manager, queue);
     var direct: ?Direct = if (s.use_direct) Direct.open(s) else null;
+    defer if (direct) |*d| d.close(s);
     var queued: [4]?Sensor = .{ null, null, s.mag, s.baro };
     if (direct == null) {
         queued[0] = s.accel;
@@ -289,10 +305,15 @@ fn run(s: *Session) void {
     }
     const caps = [4]u32{ std.math.maxInt(u32), std.math.maxInt(u32), 100, 50 };
     for (queued, caps) |sensor, cap| {
-        if (sensor) |x| _ = c.ASensorEventQueue_registerSensor(queue, x, s.periodUs(x, cap), 0);
+        if (sensor) |x| {
+            const status = c.ASensorEventQueue_registerSensor(queue, x, s.periodUs(x, cap), 0);
+            if (status < 0 and (x == s.accel or x == s.gyro)) return;
+        }
     }
     log(if (direct != null) "imu: direct channel" else "imu: event queue");
-    while (s.running.load(.seq_cst)) {
+    s.phase.store(.streaming, .release);
+    _ = std.c.sem_post(&s.started);
+    while (s.phase.load(.acquire) == .streaming) {
         _ = c.ALooper_pollOnce(if (direct != null) direct_poll_ms else queue_poll_ms, null, null, null);
         drainQueue(s, queue);
         if (direct) |*d| d.drain(s);
@@ -303,7 +324,6 @@ fn run(s: *Session) void {
     drainQueue(s, queue);
     if (direct) |*d| {
         d.drain(s);
-        d.close(s);
     }
 }
 
@@ -313,14 +333,18 @@ fn find(manager: *c.ASensorManager, types: []const c_int) ?Sensor {
 }
 
 pub fn start(imu_path: [*:0]const u8, env_path: [*:0]const u8, max_rate_hz: i32, use_direct: bool, record_mag: bool, record_baro: bool) ?*Session {
-    const manager = c.ASensorManager_getInstanceForPackage("us.z1x.parale") orelse return null;
-    const accel = find(manager, &.{ c.ASENSOR_TYPE_ACCELEROMETER_UNCALIBRATED, c.ASENSOR_TYPE_ACCELEROMETER }) orelse return null;
-    const gyro = find(manager, &.{ c.ASENSOR_TYPE_GYROSCOPE_UNCALIBRATED, c.ASENSOR_TYPE_GYROSCOPE }) orelse return null;
-    const imu_fd = file.openWrite(imu_path) catch return null;
+    return create(imu_path, env_path, max_rate_hz, use_direct, record_mag, record_baro) catch null;
+}
+
+fn create(imu_path: [*:0]const u8, env_path: [*:0]const u8, max_rate_hz: i32, use_direct: bool, record_mag: bool, record_baro: bool) !*Session {
+    const manager = c.ASensorManager_getInstanceForPackage("us.z1x.parale") orelse return error.Unsupported;
+    const accel = find(manager, &.{ c.ASENSOR_TYPE_ACCELEROMETER_UNCALIBRATED, c.ASENSOR_TYPE_ACCELEROMETER }) orelse return error.Unsupported;
+    const gyro = find(manager, &.{ c.ASENSOR_TYPE_GYROSCOPE_UNCALIBRATED, c.ASENSOR_TYPE_GYROSCOPE }) orelse return error.Unsupported;
+    const imu_fd = try file.openWrite(imu_path);
     errdefer file.close(imu_fd);
-    const env_fd = file.openWrite(env_path) catch return null;
+    const env_fd = try file.openWrite(env_path);
     errdefer file.close(env_fd);
-    const s = std.heap.c_allocator.create(Session) catch return null;
+    const s = try std.heap.c_allocator.create(Session);
     errdefer std.heap.c_allocator.destroy(s);
     s.* = .{
         .manager = manager,
@@ -333,15 +357,27 @@ pub fn start(imu_path: [*:0]const u8, env_path: [*:0]const u8, max_rate_hz: i32,
         .imu_fd = imu_fd,
         .env_fd = env_fd,
     };
-    s.thread = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, run, .{s}) catch return null;
+    if (std.c.sem_init(&s.started, 0, 0) != 0) return error.Unsupported;
+    errdefer _ = std.c.sem_destroy(&s.started);
+    s.thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, run, .{s});
+    while (std.c.sem_wait(&s.started) != 0) {}
+    if (s.phase.load(.acquire) == .failed) {
+        join(s);
+        return error.Unsupported;
+    }
     return s;
 }
 
-pub fn stop(s: *Session) Stats {
-    s.running.store(false, .seq_cst);
-    if (s.looper.load(.seq_cst)) |l| c.ALooper_wake(l);
+fn join(s: *Session) void {
     s.thread.join();
     if (s.looper.load(.seq_cst)) |l| c.ALooper_release(l);
+}
+
+pub fn stop(s: *Session) Stats {
+    s.phase.store(.stopping, .release);
+    if (s.looper.load(.seq_cst)) |l| c.ALooper_wake(l);
+    join(s);
+    _ = std.c.sem_destroy(&s.started);
     s.flushImu();
     s.flushEnv();
     file.close(s.imu_fd);
@@ -359,8 +395,13 @@ pub fn stop(s: *Session) Stats {
 
 pub fn poll(s: *Session, out: []f32) bool {
     const n = @min(out.len, s.live.len);
-    for (out[0..n], s.live[0..n]) |*o, *v| o.* = @bitCast(v.load(.monotonic));
-    return s.ready.load(.acquire);
+    while (true) {
+        const version = s.revision.load(.acquire);
+        if (version == 0) return false;
+        if (version & 1 != 0) continue;
+        for (out[0..n], s.live[0..n]) |*o, *v| o.* = @bitCast(v.load(.acquire));
+        if (version == s.revision.load(.acquire)) return true;
+    }
 }
 
 pub fn bytesWritten(s: *Session) u64 {

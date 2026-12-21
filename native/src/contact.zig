@@ -81,7 +81,10 @@ pub fn contactSheet(tiles: []const u8, tile_w: usize, tile_h: usize, cols: usize
     const total = stride * rows * tile_h;
     if (tiles.len < count * tile_bytes or out.len < total * 4) return false;
     const px = std.mem.bytesAsSlice([4]u8, out[0 .. total * 4]);
-    @memset(px, background);
+    for (count..cols * rows) |i| {
+        const cell = Cell{ .px = px, .stride = stride, .x = i % cols * tile_w, .y = i / cols * tile_h, .w = tile_w, .h = tile_h };
+        cell.fill(0, 0, tile_w, tile_h, background);
+    }
     for (0..count) |i| {
         const cell = Cell{ .px = px, .stride = stride, .x = i % cols * tile_w, .y = i / cols * tile_h, .w = tile_w, .h = tile_h };
         const src = tiles[i * tile_bytes ..][0..tile_bytes];
