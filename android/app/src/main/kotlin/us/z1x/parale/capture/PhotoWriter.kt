@@ -59,6 +59,7 @@ internal sealed interface Assembly {
         var still: Slot<StillPart>,
     ) : Assembly {
         var timestamp: Long? = null
+        var depthPass: Int? = null
         var result: TotalCaptureResult? = null
     }
 }
@@ -85,7 +86,7 @@ internal fun writePhoto(
     result: TotalCaptureResult,
     c: CameraCharacteristics,
     blur: Float?,
-    tracking: JSONObject?,
+    tracking: () -> JSONObject?,
 ): ShotRecord {
     val raw = (parts.raw as? Slot.Ready)?.value
     val still = (parts.still as? Slot.Ready)?.value
@@ -163,6 +164,7 @@ internal fun writePhoto(
     val meta =
         JSONObject()
             .put("timestamp_ns", ts)
+            .put("depth_pass_id", parts.depthPass)
             .put("camera_id", parts.cameraId)
             .put("physical_id", physical)
             .put("exposure_ns", exposure)
@@ -179,7 +181,7 @@ internal fun writePhoto(
             .put("white_level", white)
             .put("neutral_color_point", JSONArray(neutral.map { it.toDouble() }))
             .put("blur_score", blur?.toDouble() ?: JSONObject.NULL)
-            .put("tracking", tracking)
+            .put("tracking", tracking())
             .put("distortion_correction_mode", result.get(CaptureResult.DISTORTION_CORRECTION_MODE))
             .put("intrinsics_px", result.get(CaptureResult.LENS_INTRINSIC_CALIBRATION)?.let { JSONArray(it.toList()) })
             .put("crop_ltrb_px", result.get(CaptureResult.SCALER_CROP_REGION)?.let { JSONArray(listOf(it.left, it.top, it.right, it.bottom)) })

@@ -10,10 +10,12 @@ import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import com.google.ar.core.Anchor
 import com.google.ar.core.ArCoreApk
 import com.google.ar.core.Config
 import com.google.ar.core.Coordinates2d
+import com.google.ar.core.Frame
 import com.google.ar.core.Plane
 import com.google.ar.core.Pose
 import com.google.ar.core.Session
@@ -22,6 +24,7 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.util.EnumSet
 import java.util.Locale
 import java.util.concurrent.Executors
 import javax.microedition.khronos.egl.EGLConfig
@@ -67,37 +70,99 @@ class DepthEngine(
         main.post { poll(0) }
     }
 
-    fun prepare(
-        files: SessionFiles,
-        firstIndex: Int,
-        onDepthSaved: (DepthRecord) -> Unit,
-        onError: (String) -> Unit,
-    ) {
+    internal class Output(val files: SessionFiles, val saved: (DepthRecord) -> Unit) {
+        var nextIndex = 1
+        var nextPass = 1
+    }
+
+    private fun configure(session: Session) {
+        session.configure(session.config.apply {
+            depthMode = when {
+                session.isDepthModeSupported(Config.DepthMode.RAW_DEPTH_ONLY) -> Config.DepthMode.RAW_DEPTH_ONLY
+                session.isDepthModeSupported(Config.DepthMode.AUTOMATIC) -> Config.DepthMode.AUTOMATIC
+                else -> error("Depth is not supported")
+            }
+            planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
+            focusMode = Config.FocusMode.AUTO
+            updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
+        })
+    }
+
+    internal fun prepare(output: Output, onError: (String) -> Unit) {
         check(state == State.Idle)
         val session = Session(context)
         try {
-            session.run {
-                configure(
-                    config.apply {
-                        depthMode =
-                            when {
-                                isDepthModeSupported(Config.DepthMode.RAW_DEPTH_ONLY) -> Config.DepthMode.RAW_DEPTH_ONLY
-                                isDepthModeSupported(Config.DepthMode.AUTOMATIC) -> Config.DepthMode.AUTOMATIC
-                                else -> error("Depth is not supported")
-                            }
-                        planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
-                        focusMode = Config.FocusMode.AUTO
-                        updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
-                    },
-                )
-                resume()
-            }
-            files.planes.parentFile?.mkdirs()
-            state = State.Prepared(Renderer(session, files, firstIndex, onDepthSaved, onError))
+            configure(session)
+            session.resume()
+            state = State.Prepared(Renderer(session, output, onError))
         } catch (e: Exception) {
             runCatching { session.pause() }
             runCatching { session.close() }
             throw e
+        }
+    }
+
+    internal fun share(cameraId: String, output: Output): Shared? {
+        val session = Session(context, EnumSet.of(Session.Feature.SHARED_CAMERA))
+        try {
+            if (session.cameraConfig.cameraId != cameraId) {
+                session.close()
+                return null
+            }
+            configure(session)
+            return Shared(session, output)
+        } catch (e: Exception) {
+            session.close()
+            throw e
+        }
+    }
+
+    internal inner class Shared(private val session: Session, output: Output) : AutoCloseable {
+        val camera = session.sharedCamera
+        private val renderer = Renderer(session, output) { Log.w("Parale", it) }
+        private var texture: DepthTexture? = null
+        private var shutter = 0L
+        var cameraTime = 0L
+            private set
+        var running = false
+            private set
+
+        fun resume() {
+            if (running) return
+            if (texture == null) {
+                val target = DepthTexture()
+                texture = target
+                session.setCameraTextureName(target.bind())
+            }
+            session.resume()
+            running = true
+        }
+
+        fun onShutter(timestamp: Long): Int {
+            shutter = timestamp
+            return renderer.passId
+        }
+
+        fun update(needImage: Boolean): Image? {
+            val frame = session.update()
+            val time = frame.androidCameraTimestamp.takeIf { it > 0L } ?: frame.timestamp
+            if (time <= cameraTime) return null
+            cameraTime = time
+            if (shutter > 0) renderer.capture(frame, cameraTime == shutter)
+            if (!needImage) return null
+            return runCatching { frame.acquireCameraImage() }.getOrNull()
+        }
+
+        fun pause() {
+            if (!running) return
+            running = false
+            runCatching { session.pause() }
+        }
+
+        override fun close() {
+            pause()
+            exportPlanes(renderer)
+            texture?.close()
         }
     }
 
@@ -110,24 +175,25 @@ class DepthEngine(
         view.onResume()
     }
 
-    suspend fun stopAndExportPlanes(): Int? {
+    suspend fun stopAndExportPlanes() {
         val current = state
         val renderer = when (current) {
             is State.Prepared -> current.renderer
             is State.Running -> current.renderer
-            else -> return null
+            else -> return
         }
         state = State.Stopping
         if (current is State.Running) current.view.onPause()
-        return withContext(Dispatchers.IO) {
+        withContext(Dispatchers.IO) {
             synchronized(renderer) { exportPlanes(renderer) }
         }
     }
 
-    private fun exportPlanes(renderer: Renderer): Int {
+    private fun exportPlanes(renderer: Renderer) {
         val s = renderer.session
         try {
             io.submit(Runnable {}).get()
+            if (!renderer.hasDepth) return
             val planes =
                 runCatching {
                     s.getAllTrackables(Plane::class.java).filter { it.trackingState != TrackingState.STOPPED && it.subsumedBy == null }
@@ -159,7 +225,6 @@ class DepthEngine(
             tracking.value = false
             state = State.Idle
         }
-        return maxOf(renderer.nextIndex, renderer.passId + 1)
     }
 
     fun shutdown() {
@@ -187,7 +252,7 @@ class DepthEngine(
             return
         }
         val total = depthBytes + confBytes + (color?.length() ?: 0L)
-        renderer.onDepthSaved(record.copy(bytes = total, colorPath = color?.path))
+        renderer.output.saved(record.copy(bytes = total, colorPath = color?.path))
     }
 
     private fun jpeg(image: Image, file: File): File? = try {
@@ -261,12 +326,12 @@ class DepthEngine(
 
     private inner class Renderer(
         val session: Session,
-        val files: SessionFiles,
-        var nextIndex: Int,
-        val onDepthSaved: (DepthRecord) -> Unit,
+        val output: Output,
         val onError: (String) -> Unit,
     ) : GLSurfaceView.Renderer {
-        val passId = nextIndex
+        val files = output.files
+        val passId = output.nextPass++
+        val hasDepth get() = lastDepthNs != 0L
         private var origin: Anchor? = null
 
         @Volatile private var saving = false
@@ -346,24 +411,33 @@ class DepthEngine(
             GLES30.glEnableVertexAttribArray(0)
             GLES30.glEnableVertexAttribArray(1)
             GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+            capture(frame)
+        }
+
+        fun capture(frame: Frame, atShutter: Boolean = false) {
             val camera = frame.camera
             val ok = camera.trackingState == TrackingState.TRACKING && (origin == null || origin?.trackingState == TrackingState.TRACKING)
             tracking.value = ok
-            if (!ok || saving || frame.timestamp - lastDepthNs < 333_000_000L) return
+            if (!ok || saving || !atShutter && frame.timestamp - lastDepthNs < 333_000_000L) return
             val depthImage = runCatching { frame.acquireRawDepthImage16Bits() }.getOrNull() ?: return
             try {
                 val confImage = runCatching { frame.acquireRawDepthConfidenceImage() }.getOrNull() ?: return
                 try {
-                    if (depthImage.timestamp <= lastImageNs) return
-                    if (nextIndex == passId) {
-                        origin = runCatching { s.createAnchor(Pose.makeTranslation(camera.pose.translation)) }.getOrNull()
-                    }
+                    if (depthImage.timestamp <= lastImageNs && !atShutter) return
                     lastImageNs = depthImage.timestamp
+                    val conf = packed(confImage, 1)
+                    val depth = packed(depthImage, 2)
+                    val valid = conf.indices.any { i ->
+                        conf[i].toInt() != 0 && (depth[2 * i].toInt() != 0 || depth[2 * i + 1].toInt() != 0)
+                    }
+                    if (!valid) return
+                    if (!hasDepth) {
+                        files.planes.parentFile?.mkdirs()
+                        origin = runCatching { session.createAnchor(Pose.makeTranslation(camera.pose.translation)) }.getOrNull()
+                    }
                     lastDepthNs = frame.timestamp
                     val w = depthImage.width
                     val h = depthImage.height
-                    val depth = packed(depthImage, 2)
-                    val conf = packed(confImage, 1)
                     val ts = depthImage.timestamp
                     val k = camera.imageIntrinsics
                     val dims = k.imageDimensions
@@ -372,7 +446,7 @@ class DepthEngine(
                     val f = k.focalLength
                     val c = k.principalPoint
                     val intrinsics = floatArrayOf(f[0] * sx, f[1] * sy, c[0] * sx, c[1] * sy)
-                    val name = "d%04d".format(Locale.US, nextIndex++)
+                    val name = "d%04d".format(Locale.US, output.nextIndex++)
                     val record = DepthRecord(
                         name, ts, files.depth(name).path, files.confidence(name).path, w, h, intrinsics, localPose(camera.pose), 0L,
                         frameTimestampNs = frame.timestamp, passId = passId, cameraTimestampNs = frame.androidCameraTimestamp,

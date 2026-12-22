@@ -1,6 +1,7 @@
 package us.z1x.parale.archive
 
 import java.io.File
+import kotlin.math.abs
 import org.json.JSONArray
 import org.json.JSONObject
 import us.z1x.parale.capture.calibrate
@@ -13,6 +14,7 @@ internal fun Snapshot.indexShots(entries: JSONArray): Pair<JSONObject, JSONObjec
     val planes = JSONArray()
     val rulers = JSONArray()
     val pairs = JSONArray()
+    val passes = depths.filter { it.cameraTimestampNs > 0 }.groupBy { it.passId }
     for (i in 0 until entries.length()) {
         val entry = entries.getJSONObject(i)
         entry.put("geometry_status", if (entry.isNull("preview_path")) "no_preview" else "not_analyzed")
@@ -22,6 +24,13 @@ internal fun Snapshot.indexShots(entries: JSONArray): Pair<JSONObject, JSONObjec
         val file = files.metadata(id)
         if (!file.isFile) continue
         val meta = runCatching { JSONObject(file.readText()) }.getOrNull() ?: continue
+        val time = entry.getLong("timestamp_ns")
+        val nearest = passes[meta.optInt("depth_pass_id", -1)]?.minByOrNull { abs(it.cameraTimestampNs - time) }
+        if (nearest != null && abs(nearest.cameraTimestampNs - time) <= 200_000_000L) {
+            entry.put("depth_frame_id", nearest.id)
+                .put("depth_offset_ns", nearest.cameraTimestampNs - time)
+                .put("depth_sample_offset_ns", nearest.timestampNs - nearest.frameTimestampNs)
+        }
         entry.put("meta_path", "meta/$id.json")
             .put("orientation_deg", meta.opt("orientation_deg"))
             .put("blur_score", meta.opt("blur_score") ?: JSONObject.NULL)
@@ -136,5 +145,8 @@ internal fun archiveGuide(manifest: JSONObject): String {
         appendLine("Tracking uses unrotated YUV pixels and zero-based camera indices. A keyframe flags a track sample without an image. Match IDs only in consecutive records of a group.")
         appendLine("Tiles are a 3×3 row-major grid of Laplacian energy, dark fraction (Y ≤ 20) and clipped fraction (Y ≥ 233). Video strips show up to four nearest keyframes in time order.")
         appendLine("ARCore depth is little-endian uint16 mm, zero invalid. Confidence is uint8. Poses map the camera to a Y-up world in metres, looking down -Z. Each pass has its own frame. Check colour and depth timestamps.")
+        if (counts.optInt("depth_frames") > 0 && counts.optInt("photos") > 0) {
+            appendLine("depth_frame_id links a frame from the same pass. depth_offset_ns is camera time minus photo time. depth_sample_offset_ns is raw depth time minus frame time. Older depth can be reprojected. Check motion and register the views before measuring.")
+        }
     }
 }

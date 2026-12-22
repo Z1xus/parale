@@ -60,7 +60,13 @@ private sealed interface SessionState {
     data object Discarding : SessionState
 }
 
-private class Capture(val files: SessionFiles, val settings: SettingsState, var cameraId: String, val analysis: PhotoAnalysis) {
+private class Capture(
+    val files: SessionFiles,
+    val settings: SettingsState,
+    var cameraId: String,
+    val analysis: PhotoAnalysis,
+    onDepth: (Capture, DepthRecord) -> Unit,
+) {
     val captureSettings = settingsJson(settings)
     var imuStarted = false
     val createdMs = System.currentTimeMillis()
@@ -72,7 +78,7 @@ private class Capture(val files: SessionFiles, val settings: SettingsState, var 
     var hud by mutableStateOf(CaptureHudState())
     var shotIndex = 0
     var videoAttempt = 0L
-    var nextDepth = 1
+    val depth = DepthEngine.Output(files) { onDepth(this, it) }
     var shotBytes = 0L
     var otherBytes = 0L
     private var segmentStart = startNs
@@ -156,7 +162,7 @@ class SessionController(app: Application) : AndroidViewModel(app) {
     private fun lensId() = camera.lenses[camera.activeLensIndex.value].cameraId
 
     fun preWarm() {
-        if (visible && state == SessionState.Inactive) camera.preWarmOpen()
+        if (visible && state == SessionState.Inactive && !(arCoreAvailable && prefs.state.value.arCoreEnabled)) camera.preWarmOpen()
     }
 
     val onSaveProfile: (() -> Unit)?
@@ -222,8 +228,15 @@ class SessionController(app: Application) : AndroidViewModel(app) {
                 }
             }.orEmpty()
             val analysis = PhotoAnalysis(scope, camera, files, settings.markerSizeMm, selected)
-            val run = Capture(files, settings, cameraId, analysis)
-            camera.startTracking(files)
+            val run = Capture(files, settings, cameraId, analysis) { capture, frame ->
+                scope.launch {
+                    capture.depths += frame
+                    capture.otherBytes += frame.bytes
+                    capture.hud = capture.hud.copy(depthCount = capture.depths.size)
+                    store.persist(snapshot(capture))
+                }
+            }
+            camera.startTracking(files, if (arCoreAvailable && settings.arCoreEnabled) { id -> depth.share(id, run.depth) } else null)
             run.imuStarted = withContext(Dispatchers.IO) { sensors.startSession(files.imu.path, files.env.path, run.settings) }
             if (!run.imuStarted) message = "Motion sensors are off"
             state = SessionState.Active(run)
@@ -389,7 +402,7 @@ class SessionController(app: Application) : AndroidViewModel(app) {
             if (run.hud.mode is ActiveMode.Depth) return@serial stopMode(run, false)
             run.hud = run.hud.copy(mode = ActiveMode.ReleasingCamera)
             camera.waitForPendingWrites()
-            camera.pauseForArCore()
+            camera.closeCamera()
             if (!visible) {
                 run.hud = run.hud.copy(mode = ActiveMode.Camera)
                 return@serial
@@ -397,21 +410,14 @@ class SessionController(app: Application) : AndroidViewModel(app) {
             val generation = SystemClock.elapsedRealtimeNanos()
             try {
                 withContext(Dispatchers.IO) {
-                    depth.prepare(run.files, run.nextDepth, onDepthSaved = { frame ->
-                        scope.launch {
-                            run.depths += frame
-                            run.otherBytes += frame.bytes
-                            run.hud = run.hud.copy(depthCount = run.depths.size)
-                            store.persist(snapshot(run))
-                        }
-                    }, onError = { error ->
+                    depth.prepare(run.depth) { error ->
                         serial {
                             if (active === run && (run.hud.mode as? ActiveMode.Depth)?.generation == generation) {
                                 message = error
                                 stopMode(run, false)
                             }
                         }
-                    })
+                    }
                 }
                 run.split("arcore", "arcore")
                 run.hud = run.hud.copy(mode = ActiveMode.Depth(generation))
@@ -439,7 +445,7 @@ class SessionController(app: Application) : AndroidViewModel(app) {
 
             is ActiveMode.Depth -> {
                 run.hud = run.hud.copy(mode = mode.copy(stopping = true))
-                run.nextDepth = depth.stopAndExportPlanes() ?: run.nextDepth
+                depth.stopAndExportPlanes()
                 run.split(lensId())
             }
 

@@ -17,6 +17,7 @@ import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.hardware.camera2.params.StreamConfigurationMap
+import android.media.Image
 import android.media.ImageReader
 import android.os.Build
 import android.os.Handler
@@ -111,6 +112,7 @@ class CameraEngine(
     private val focusToken = Any()
 
     private val activeFlow = MutableStateFlow(0)
+    private var mainLens = 0
     private val lockedFlow = MutableStateFlow(false)
     private val liveBytesFlow = MutableStateFlow(0L)
     private val pendingFlow = MutableStateFlow(0)
@@ -127,6 +129,8 @@ class CameraEngine(
     val scan: StateFlow<Scan?> = scanFlow.asStateFlow()
 
     private var settings = SettingsState()
+    private var openDepth: ((String) -> DepthEngine.Shared?)? = null
+    private var shared: DepthEngine.Shared? = null
     private sealed interface Device {
         data object Closed : Device
         class Opening(val callback: DeviceCallback) : Device
@@ -179,6 +183,7 @@ class CameraEngine(
     private val rawPool = RawPool(MAX_PENDING)
 
     private val lens get() = lenses.getOrNull(activeFlow.value)
+    private val wantsDepth get() = openDepth != null && activeFlow.value == mainLens && analysisLimit.current() == AnalysisLevel.HIGH
 
     private inner class DeviceCallback(val id: String) : CameraDevice.StateCallback() {
         override fun onOpened(camera: CameraDevice) {
@@ -188,7 +193,9 @@ class CameraEngine(
         }
 
         override fun onDisconnected(camera: CameraDevice) {
-            if (device === camera || (hardware as? Device.Opening)?.callback === this) closeDevice()
+            if (device === camera || (hardware as? Device.Opening)?.callback === this) {
+                if (shared != null && texture != null && recording == null) fallback() else closeDevice()
+            }
             camera.close()
         }
 
@@ -197,7 +204,7 @@ class CameraEngine(
         override fun onClosed(camera: CameraDevice) {
             val closing = hardware as? Device.Closing ?: return
             if (closing.callback !== this) return
-            hardware = Device.Closed
+            releaseCamera()
             closeWaiters.toList().also { closeWaiters.clear() }.forEach { it() }
             if (closing.next == Next.Reopen) ensureOpen()
         }
@@ -215,8 +222,22 @@ class CameraEngine(
                 val first = firstPreview
                 if (first?.request?.tag != request.tag || first?.get(physical) != result.get(physical)) firstPreview = result
                 lastResult = result
+                updateDepth(result)
             }
         }
+
+    private fun updateDepth(result: CaptureResult) {
+        val depth = shared?.takeIf { it.running } ?: return
+        if (inflight.isEmpty() && (analysisLimit.current() ?: AnalysisLevel.LOW) == AnalysisLevel.LOW) return fallback()
+        try {
+            val image = depth.update(yuvReader == null) ?: return
+            val time = depth.cameraTime
+            if (!analysisHandler.post { image.use { analyze(it, result, time) } }) image.close()
+        } catch (e: Exception) {
+            Log.w(TAG, "Depth update failed", e)
+            if (inflight.isEmpty()) fallback()
+        }
+    }
 
     private val videoCallback =
         object : CameraCaptureSession.CaptureCallback() {
@@ -289,28 +310,34 @@ class CameraEngine(
             image.use {
                 val preview = firstPreview ?: return@use
                 val index = activeFlow.value
-                if (preview.request.tag != index || it.timestamp < (preview.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L)) return@use
-                val y = it.planes[0]
-                val score = NativeBridge.scoreSharpnessLuma(y.buffer, it.width, it.height, y.rowStride)
-                synchronized(sharpness) {
-                    sharpTimes[nextScore] = it.timestamp
-                    sharpness[nextScore] = score
-                    nextScore = (nextScore + 1) % sharpness.size
-                }
-                val current = tracker ?: return@use
-                val physical = preview.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
-                val camera = if (physical == null) index else specs.indexOfFirst { spec -> spec.physicalId == physical }
-                if (camera < 0) return@use
-                try {
-                    current.accept(y.buffer, it.width, it.height, y.rowStride, it.timestamp, camera, sensorRotation, sensorAspect, analysisLimit.current())
-                } catch (_: java.io.IOException) {
-                    tracker = null
-                    runCatching { current.close() }
-                }
+                if (preview.request.tag is Int && preview.request.tag != index) return@use
+                if (it.timestamp < (preview.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L)) return@use
+                analyze(it, preview, it.timestamp)
             }
         }
 
-    internal fun startTracking(files: SessionFiles) {
+    private fun analyze(image: Image, preview: CaptureResult, time: Long) {
+        val y = image.planes[0]
+        val score = NativeBridge.scoreSharpnessLuma(y.buffer, image.width, image.height, y.rowStride)
+        synchronized(sharpness) {
+            sharpTimes[nextScore] = time
+            sharpness[nextScore] = score
+            nextScore = (nextScore + 1) % sharpness.size
+        }
+        val current = tracker ?: return
+        val physical = preview.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+        val camera = if (physical == null) activeFlow.value else specs.indexOfFirst { it.physicalId == physical }
+        if (camera < 0) return
+        try {
+            current.accept(y.buffer, image.width, image.height, y.rowStride, time, camera, sensorRotation, sensorAspect, analysisLimit.current())
+        } catch (_: java.io.IOException) {
+            tracker = null
+            runCatching { current.close() }
+        }
+    }
+
+    internal fun startTracking(files: SessionFiles, depth: ((String) -> DepthEngine.Shared?)?) {
+        handler.post { openDepth = depth }
         analysisHandler.post {
             runCatching { tracker?.close() }
             tracker = FrameTracker(files.tracks, scanFlow)
@@ -318,6 +345,7 @@ class CameraEngine(
     }
 
     internal suspend fun stopTracking() = suspendCoroutine<Unit> { done ->
+        handler.post { openDepth = null }
         analysisHandler.post {
             runCatching { tracker?.close() }
             tracker = null
@@ -369,7 +397,9 @@ class CameraEngine(
             activeFlow.value = index
             scanFlow.value = null
             clearFocus()
-            if (lens?.cameraId == device?.id && stream is Stream.Still) {
+            if (lens?.cameraId == device?.id && (shared != null || wantsDepth)) {
+                closeDevice(Next.Reopen)
+            } else if (lens?.cameraId == device?.id && stream is Stream.Still) {
                 if (!setRepeating()) {
                     activeFlow.value = previous
                     return@post continuation.resume(null)
@@ -417,6 +447,7 @@ class CameraEngine(
             aeRegions = rect.takeIf { (c.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0) > 0 }
             aeLocked = false
             lockedFlow.value = lockAeAf
+            if (lockAeAf) shared?.pause()
             setRepeating()
             val trigger = request(d, c) ?: return@post
             trigger.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
@@ -447,6 +478,7 @@ class CameraEngine(
                 runCatching { session?.capture(b.build(), if (recording != null) videoCallback else null, handler) }
             }
             setRepeating()
+            if (stream is Stream.Still) resumeDepth()
         }
     }
 
@@ -558,28 +590,22 @@ class CameraEngine(
         }
     }
 
-    suspend fun pauseForArCore() = suspendCoroutine<Unit> { c ->
+    suspend fun closeCamera() = suspendCoroutine<Unit> { c ->
         handler.post {
             texture = null
             closeDevice { c.resume(Unit) }
         }
     }
 
-    fun closeCamera() {
-        handler.post {
-            texture = null
-            closeDevice()
-        }
-    }
-
     suspend fun shutdown() {
-        pauseForArCore()
+        closeCamera()
         workers.shutdown()
         listOf(ioHandler, analysisHandler, encoderHandler, handler).forEach { it.looper.quitSafely() }
     }
 
     private fun probe() {
-        activeFlow.value = catalog.probe()
+        mainLens = catalog.probe()
+        activeFlow.value = mainLens
     }
 
     private fun ensureOpen() {
@@ -594,16 +620,52 @@ class CameraEngine(
             Device.Closed -> {
                 val callback = DeviceCallback(target)
                 hardware = Device.Opening(callback)
+                if (wantsDepth) {
+                    shared = runCatching { openDepth?.invoke(target) }.onFailure {
+                        Log.w(TAG, "Depth unavailable", it)
+                        openDepth = null
+                    }.getOrNull()
+                }
                 try {
-                    manager.openCamera(target, cameraExecutor, callback)
+                    val wrapped = shared?.camera?.createARDeviceStateCallback(callback, handler) ?: callback
+                    manager.openCamera(target, cameraExecutor, wrapped)
                 } catch (_: SecurityException) {
-                    hardware = Device.Closed
+                    releaseCamera()
                     failInflight("Camera access is off")
                 } catch (_: Exception) {
-                    hardware = Device.Closed
+                    val retry = shared != null
+                    releaseCamera()
+                    if (retry) {
+                        openDepth = null
+                        return ensureOpen()
+                    }
                     failInflight("The camera is not available")
                 }
             }
+        }
+    }
+
+    private fun releaseCamera() {
+        shared?.close()
+        shared = null
+        hardware = Device.Closed
+    }
+
+    private fun fallback() {
+        openDepth = null
+        closeDevice(Next.Reopen)
+    }
+
+    private fun resumeDepth() {
+        val depth = shared ?: return
+        if (depth.running || lockedFlow.value) return
+        try {
+            depth.resume()
+            depth.camera.setCaptureCallback(previewCallback, handler)
+            runReady()
+        } catch (e: Exception) {
+            Log.w(TAG, "Shared camera failed", e)
+            fallback()
         }
     }
 
@@ -622,7 +684,9 @@ class CameraEngine(
 
             else -> closeSession()
         }
-        failInflight("The camera closed")
+        inflight.toList().forEach {
+            if (next != Next.Reopen || it.assembly != Assembly.Queued) fail(it, "The camera closed")
+        }
         clearFocus()
         closeReaders()
         lastResult = null
@@ -648,6 +712,7 @@ class CameraEngine(
     private fun closeSession() {
         val current = stream
         if (current is Stream.Draining) return
+        shared?.pause()
         val old = session
         stream = Stream.Idle
         runCatching { old?.close() }
@@ -657,9 +722,10 @@ class CameraEngine(
         firstPreview = null
         rawReader?.let { ioHandler.post { it.close() } }
         stillReader?.let { ioHandler.post { it.close() } }
-        yuvReader?.let { reader ->
+        val reader = yuvReader
+        if (reader != null || shared != null) {
             analysisHandler.post {
-                reader.close()
+                reader?.close()
                 tracker?.reset()
                 synchronized(sharpness) {
                     sharpTimes.fill(0)
@@ -690,7 +756,10 @@ class CameraEngine(
         val l = lens ?: return
         if (recording != null) return
         if (d.id != l.cameraId) return ensureOpen()
-        if (stream is Stream.Still) return runReady()
+        if (stream is Stream.Still) {
+            if (shared?.running != false || lockedFlow.value) runReady()
+            return
+        }
         if (stream != Stream.Idle || tex.isReleased) return
         val c = catalog.chars(d.id) ?: return
         val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
@@ -743,18 +812,24 @@ class CameraEngine(
             stream = Stream.Idle
             return failInflight("The camera is not ready")
         }
-        val next = { attemptStill(d, map, aspect, plans, index + 1, keep) }
+        val depth = shared
+        fun next() {
+            if (depth == null) return attemptStill(d, map, aspect, plans, index + 1, keep)
+            if (plan.yuv == null) return fallback()
+            attemptStill(d, map, aspect, listOf(plan.copy(yuv = null)), 0, keep)
+        }
         val outputs = try {
             val preview = setPreview(tex, plan.preview)
             rawReader = plan.raw?.let { f -> reader(map.getOutputSizes(f).maxBy { it.width * it.height }, f, 3, onRaw, ioHandler) }
             stillReader = plan.still?.let { f -> reader(stillSize(map.getOutputSizes(f), aspect), f, 3, onStill, ioHandler) }
             yuvReader = plan.yuv?.let { reader(it, ImageFormat.YUV_420_888, 4, onYuv, analysisHandler) }
+            depth?.camera?.setAppSurfaces(d.id, listOfNotNull(preview, yuvReader?.surface))
             listOfNotNull(
                 OutputConfiguration(preview),
                 yuvReader?.let { OutputConfiguration(it.surface) },
                 stillReader?.let { OutputConfiguration(it.surface).apply { if (plan.hdr) dynamicRangeProfile = DynamicRangeProfiles.HLG10 } },
                 rawReader?.let { OutputConfiguration(it.surface) },
-            )
+            ) + depth?.camera?.arCoreSurfaces.orEmpty().map { OutputConfiguration(it) }
         } catch (_: Exception) {
             return next()
         }
@@ -772,16 +847,27 @@ class CameraEngine(
                         closeSession()
                         return next()
                     }
-                    runReady()
+                    if (depth == null || lockedFlow.value) {
+                        runReady()
+                    } else {
+                        handler.postDelayed({
+                            if (session === s && !depth.running && !lockedFlow.value) fallback()
+                        }, 2000)
+                    }
+                }
+
+                override fun onActive(s: CameraCaptureSession) {
+                    if (session === s) resumeDepth()
                 }
 
                 override fun onConfigureFailed(s: CameraCaptureSession) {
                     if (stream === configuring) next()
                 }
             }
-        val config = SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outputs, cameraExecutor, callback)
-        if (!runCatching { d.isSessionConfigurationSupported(config) }.getOrDefault(true)) return next()
         try {
+            val wrapped = depth?.camera?.createARSessionStateCallback(callback, handler) ?: callback
+            val config = SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outputs, cameraExecutor, wrapped)
+            if (!runCatching { d.isSessionConfigurationSupported(config) }.getOrDefault(true)) return next()
             d.createCaptureSession(config)
         } catch (e: Exception) {
             Log.w(TAG, "still session failed", e)
@@ -813,13 +899,14 @@ class CameraEngine(
         val rec = recording
         val preview = previewSurface ?: return null
         return runCatching {
-            d.createCaptureRequest(if (rec != null) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW).apply {
+            d.createCaptureRequest(if (rec != null || shared != null) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(preview)
                 if (rec != null) {
                     addTarget(rec.encoder.input)
                     set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, rec.mode.range)
                 } else {
                     yuvReader?.let { addTarget(it.surface) }
+                    shared?.camera?.arCoreSurfaces?.forEach(::addTarget)
                 }
                 applyCommon(this, c, rec != null)
             }
@@ -828,6 +915,7 @@ class CameraEngine(
 
     private fun setRepeating(): Boolean {
         val s = session ?: return false
+        if (shared?.running == true) return true
         val d = device ?: return false
         val c = catalog.chars(d.id) ?: return false
         val b = request(d, c) ?: return false
@@ -872,15 +960,23 @@ class CameraEngine(
         deadline: Long,
     ) {
         if (shot.assembly != Assembly.CheckingSharpness) return
-        if (shot.settings.blurGate && shot.angularVel >= 0.08f && yuvReader != null && SystemClock.uptimeMillis() < deadline && !sharpNow()) {
+        val analyzing = yuvReader != null || shared?.running == true
+        if (analyzing && shot.settings.blurGate && shot.angularVel >= 0.08f && SystemClock.uptimeMillis() < deadline && !sharpNow()) {
             handler.postDelayed({ gate(shot, deadline) }, shot, 15)
             return
         }
         try {
             fire(shot)
         } catch (e: Exception) {
-            fail(shot, e.message ?: "The photo failed")
+            captureFailed(shot, e.message ?: "The photo failed")
         }
+    }
+
+    private fun captureFailed(shot: Shot, message: String) {
+        val parts = shot.assembly as? Assembly.Awaiting
+        if (shared == null || inflight.size != 1 || parts?.timestamp != null) return fail(shot, message)
+        shot.assembly = Assembly.Queued
+        fallback()
     }
 
     private fun fire(shot: Shot) {
@@ -907,6 +1003,8 @@ class CameraEngine(
                 ?: return fail(shot, "The camera is not ready")
         b.addTarget(preview)
         listOfNotNull(yuvReader?.surface, raw, still).forEach(b::addTarget)
+        val depth = shared?.takeIf { it.running }
+        depth?.camera?.arCoreSurfaces?.forEach(b::addTarget)
         applyCommon(b, c, false)
         b.set(CaptureRequest.JPEG_ORIENTATION, parts.orientation)
         b.set(CaptureRequest.JPEG_QUALITY, 95.toByte())
@@ -923,6 +1021,7 @@ class CameraEngine(
                     frameNumber: Long,
                 ) {
                     if (shot.assembly !== parts) return
+                    parts.depthPass = depth?.onShutter(timestamp)
                     parts.timestamp = timestamp
                     shots[timestamp] = shot
                     orphans.remove(timestamp)?.forEach { attach(parts, it) }
@@ -937,6 +1036,7 @@ class CameraEngine(
                 ) {
                     if (shot.assembly !== parts) return
                     parts.result = result
+                    if (depth != null) updateDepth(result)
                     complete(shot)
                 }
 
@@ -944,7 +1044,9 @@ class CameraEngine(
                     session: CameraCaptureSession,
                     request: CaptureRequest,
                     failure: CaptureFailure,
-                ) = fail(shot, "The photo failed")
+                ) {
+                    if (shot.assembly === parts) captureFailed(shot, "The photo failed")
+                }
 
                 override fun onCaptureBufferLost(
                     session: CameraCaptureSession,
@@ -1028,12 +1130,15 @@ class CameraEngine(
         val index = shot.nextIndex()
         val blur = blurScoreAt(ts)
         val physical = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) ?: parts.physicalId
-        val tracking = tracker?.nearest(ts, specs.indexOfFirst { it.physicalId == physical })
+        val lensIndex = specs.indexOfFirst { it.physicalId == physical }
+        val tracking = tracker?.nearest(ts, lensIndex)
         retire(shot)
         workers.execute {
             try {
                 val c = catalog.chars(physical) ?: catalog.chars(parts.cameraId) ?: error("Camera info is missing")
-                val record = writePhoto(shot, index, parts, result, c, blur, tracking)
+                val record = writePhoto(shot, index, parts, result, c, blur) {
+                    tracker?.nearest(ts, lensIndex) ?: tracking
+                }
                 main.post { shot.onSaved(record) }
             } catch (e: Exception) {
                 shot.onError(e.message ?: "Could not save the photo")
