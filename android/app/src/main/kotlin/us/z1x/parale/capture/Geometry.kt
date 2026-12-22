@@ -91,9 +91,10 @@ internal class Geometry(private val markerSizeMm: Float, private val profiles: L
         detector.clear()
     }
 
-    fun add(shot: ShotRecord, camera: CameraSpec?, orientation: Int, maxEdge: Int): JSONObject {
+    fun add(shot: ShotRecord, camera: CameraSpec?, meta: JSONObject, maxEdge: Int): JSONObject {
         val result = JSONObject()
         val path = shot.previewPath ?: return result.put("status", "no_preview")
+        val orientation = meta.getInt("orientation_deg")
         try {
             val image = Imgcodecs.imread(path, Imgcodecs.IMREAD_GRAYSCALE).temp()
             if (image.empty()) return result.put("status", "no_preview")
@@ -131,7 +132,14 @@ internal class Geometry(private val markerSizeMm: Float, private val profiles: L
             }
             val w = profile?.getInt("width") ?: camera?.activeWidth ?: 0
             val h = profile?.getInt("height") ?: camera?.activeHeight ?: 0
-            val intrinsics = profile?.getJSONArray("intrinsics_px")
+            val intrinsics = profile?.getJSONArray("intrinsics_px") ?: meta.optJSONArray("intrinsics_px")?.takeIf { k ->
+                k.length() == 5 && (0..3).all { k.optDouble(it).isFinite() } && k.getDouble(0) > 0 && k.getDouble(1) > 0
+            }
+            val source = when {
+                profile != null -> "profile_center_crop_estimate"
+                intrinsics != null -> "capture_center_crop_estimate"
+                else -> "camera_center_crop_estimate"
+            }
             val distortion = profile?.getJSONArray("distortion_5")
             fun k(i: Int) = intrinsics?.getDouble(i) ?: camera?.intrinsics5?.getOrNull(i)?.toDouble() ?: Double.NaN
             fun d(i: Int) = distortion?.getDouble(i) ?: camera?.distortion5?.getOrNull(i)?.toDouble() ?: 0.0
@@ -159,7 +167,7 @@ internal class Geometry(private val markerSizeMm: Float, private val profiles: L
             result.put("intrinsics_px", JSONArray(listOf(fx, fy, cx, cy)))
                 .put("distortion_opencv", JSONArray(coefficients.toArray()))
                 .put("profile_index", profile?.let { profiles.indexOf(it) })
-                .put("intrinsics_source", if (profile == null) "camera_center_crop_estimate" else "profile_center_crop_estimate")
+                .put("intrinsics_source", source)
                 .put("distortion_calibrated", profile != null || camera?.distortionCalibrated == true)
 
             if (markerSizeMm > 0) {

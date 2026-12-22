@@ -38,7 +38,7 @@ internal class PhotoAnalysis(
                     val meta = JSONObject(file.readText())
                     val solver = geometry ?: Geometry(markerSizeMm, profiles).also { geometry = it }
                     val start = System.nanoTime()
-                    val result = solver.add(shot, spec, meta.getInt("orientation_deg"), level.photoEdge)
+                    val result = solver.add(shot, spec, meta, level.photoEdge)
                     cost.record(System.nanoTime() - start, level)
                     writeAtomic(file, meta.put("geometry", result).toString())
                     val marker = result.optJSONArray("markers")?.optJSONObject(0)
