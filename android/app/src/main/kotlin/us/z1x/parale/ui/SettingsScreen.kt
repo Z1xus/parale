@@ -7,6 +7,9 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,6 +23,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
@@ -29,14 +34,20 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -46,6 +57,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import us.z1x.parale.BuildConfig
 import us.z1x.parale.R
 import us.z1x.parale.core.ImuRateMode
@@ -81,6 +96,7 @@ fun SettingsScreen(
 ) {
     BackHandler(onBack = onBack)
     val context = LocalContext.current
+    val resources = LocalResources.current
     val colors = LocalParaleColors.current
     val links = LocalUriHandler.current
     val picker =
@@ -102,6 +118,22 @@ fun SettingsScreen(
     val profile =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null) onImportCalibration(uri)
+        }
+    val scope = rememberCoroutineScope()
+    val marker =
+        rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
+            if (uri == null) return@rememberLauncherForActivityResult
+            scope.launch {
+                val saved = withContext(Dispatchers.IO) {
+                    runCatching {
+                        resources.openRawResource(R.raw.parale_marker).use { input ->
+                            checkNotNull(context.contentResolver.openOutputStream(uri, "wt")).use { input.copyTo(it) }
+                        }
+                    }.isSuccess
+                }
+                val message = if (saved) "Marker PDF saved" else "Could not save the marker PDF"
+                Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+            }
         }
     val spectral = if (hasRearSpectral) 1 else 0
     val sensors = 4 + spectral + if (arCoreAvailable) 1 else 0
@@ -167,33 +199,60 @@ fun SettingsScreen(
                 Toggle(4 + spectral, sensors, "ARCore depth", settings.arCoreEnabled) { v -> onChange { it.copy(arCoreEnabled = v) } }
             }
 
-            SectionHeading("Calibration")
-            GroupedItem(
-                0,
+            SectionHeading("Scale")
+            GroupedItem(0, 3, onClick = { marker.launch("Parale marker.pdf") }) {
+                ItemLabel("Printable marker", "A4 PDF")
+                Icon(painterResource(R.drawable.ic_download), null, Modifier.size(20.dp), tint = colors.dim)
+            }
+            GroupedItem(1, 3) {
+                ItemLabel("Marker size", "Measured black square")
+                MillimeterField(settings.markerSizeMm) { v -> onChange { it.copy(markerSizeMm = v) } }
+            }
+            Guide(
                 2,
-                onClick = { profile.launch(arrayOf("application/json")) },
-                onLongClick = if (calibration.isNotEmpty()) onClearCalibration else null,
-            ) {
+                3,
+                "How to use",
+                "Print, measure and place",
+                "The square gives Parale a known length for true scale.",
+                listOf(
+                    "Tap Printable marker and save the PDF.",
+                    "Print at 100% scale. Keep the white border.",
+                    "Measure one side of the black square. It should be 40 mm.",
+                    "Enter your measurement in Marker size.",
+                    "Lay the marker flat on the surface. Keep it in your photos.",
+                ),
+            )
+
+            SectionHeading("Lens profile") {
+                Text("Optional", color = colors.dim, style = MaterialTheme.typography.labelMedium)
+            }
+            GroupedItem(0, 3) {
                 val multiple = calibration.size > 1
-                val label = if (multiple) "Lens profiles" else "Lens profile"
-                val detail = if (multiple) "${calibration.size} saved" else calibration.firstOrNull() ?: "Built-in"
-                ItemLabel(label, detail, supportingMono = true)
+                val detail = if (multiple) "${calibration.size} saved" else calibration.firstOrNull() ?: "Automatic from camera"
+                ItemLabel(if (multiple) "Profiles" else "Profile", detail, supportingMono = calibration.isNotEmpty())
                 if (calibration.isNotEmpty()) {
                     val remove = if (multiple) "Remove all profiles" else "Remove profile"
                     GlassIconButton(R.drawable.ic_close, remove, onClearCalibration, compact = true)
                 }
+            }
+            GroupedItem(1, 3, onClick = { profile.launch(arrayOf("application/json")) }) {
+                ItemLabel("Import profile", "Parale JSON for this phone")
                 Icon(painterResource(R.drawable.ic_chevron), null, Modifier.size(20.dp), tint = colors.dim)
             }
-            GroupedItem(1, 2) {
-                ItemLabel("Scale marker", "ArUco 4x4 side")
-                MillimeterField(settings.markerSizeMm) { v -> onChange { it.copy(markerSizeMm = v) } }
-            }
-            Text(
-                "Parale uses the camera’s lens data for each shot when available.\n" +
-                    "For a custom profile, set the size of an ArUco 4x4_50 ID 0 marker. Take 10+ photos with one lens at different positions and angles.",
-                Modifier.padding(start = 20.dp, end = 20.dp, top = 10.dp),
-                colors.dim,
-                style = MaterialTheme.typography.bodySmall,
+            Guide(
+                2,
+                3,
+                "Create a profile",
+                "Calibrate with the marker",
+                "A profile describes how your lens bends straight lines. It improves measurements and does not edit photos.",
+                listOf(
+                    "Set up the marker under Scale.",
+                    "Set Preview to 1600 or 2048. Use one lens and photo size for the whole scan.",
+                    "Take 10 or more photos of the whole square. Place it at the center and near each corner.",
+                    "Move close so the square looks large. Tilt the phone in at least 3 photos.",
+                    "Tap Finish, then Save lens profile. If it is missing, scan again with more varied views.",
+                    "Parale uses it automatically when lens, photo size and focus match.",
+                ),
             )
 
             SectionHeading("Archive")
@@ -252,6 +311,48 @@ private fun Toggle(
 ) {
     SwitchItem(index, count, checked, onCheckedChange) {
         if (hint != null) ItemLabel(label, hint) else ItemLabel(label)
+    }
+}
+
+@Composable
+private fun Guide(
+    index: Int,
+    count: Int,
+    title: String,
+    summary: String,
+    intro: String,
+    steps: List<String>,
+) {
+    val c = LocalParaleColors.current
+    val body = MaterialTheme.typography.bodyMedium
+    var open by rememberSaveable { mutableStateOf(false) }
+    val shown = remember { MutableTransitionState(open) }.apply { targetState = open }
+    val view = remember { BringIntoViewRequester() }
+    val turn by animateFloatAsState(if (open) 90f else 0f)
+    LaunchedEffect(open) {
+        if (open && !shown.currentState) {
+            snapshotFlow { shown.isIdle }.first { it }
+            view.bringIntoView()
+        }
+    }
+    GroupedItem(index, count, onClick = { open = !open }) {
+        Column(Modifier.weight(1f).bringIntoViewRequester(view)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                ItemLabel(title, summary)
+                Icon(painterResource(R.drawable.ic_chevron), null, Modifier.size(20.dp).rotate(turn), tint = c.dim)
+            }
+            AnimatedVisibility(shown) {
+                Column(Modifier.padding(top = 14.dp, bottom = 4.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(intro, color = c.muted, style = body)
+                    steps.forEachIndexed { i, step ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("${i + 1}", Modifier.width(14.dp), c.accent, style = body.copy(fontFamily = ParaleMono))
+                            Text(step, Modifier.weight(1f), c.text, style = body)
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

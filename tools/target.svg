@@ -7,8 +7,8 @@
     <rect width="6" height="6"/>
     <path fill="#fff" d="M1 1h1v1H1zM3 1h2v1H3zM2 2h1v1H2zM4 2h1v1H4zM3 3h2v1H3zM3 4h1v1H3z"/>
   </svg>
-  <text x="105" y="133" font-size="3.6" text-anchor="middle">ArUco DICT_4X4_50 · id 0 · outer black square 40 mm</text>
-  <text x="105" y="139" font-size="3" text-anchor="middle" fill="#555">Keep the white border. Mount flat.</text>
+  <text x="105" y="133" font-size="3.6" text-anchor="middle">Outer black square is 40 mm. Keep the white border.</text>
+  <text x="105" y="139" font-size="3" text-anchor="middle" fill="#555">ArUco DICT_4X4_50, ID 0. Lay it flat on the surface.</text>
   <g stroke="#000" stroke-width="0.3" stroke-linecap="butt">
     <path d="M55 245H155M55 245V145"/>
     <path d="M55 245v5M65 245v3M75 245v3M85 245v3M95 245v3M105 245v5M115 245v3M125 245v3M135 245v3M145 245v3M155 245v5"/>
@@ -17,5 +17,5 @@
   <text x="105" y="256" font-size="3.6" text-anchor="middle">100 mm</text>
   <text x="44" y="195" font-size="3.6" text-anchor="middle" transform="rotate(-90 44 195)">100 mm</text>
   <text x="105" y="270" font-size="3.6" text-anchor="middle">Check both scale bars. If they are not 100 mm, fix the print scale.</text>
-  <text x="105" y="276" font-size="3.6" text-anchor="middle">Measure the black square and enter it in Settings, Scale marker.</text>
+  <text x="105" y="276" font-size="3.6" text-anchor="middle">Measure the black square. Enter that size in Settings under Marker size.</text>
 </svg>

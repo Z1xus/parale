@@ -115,7 +115,11 @@ class SessionController(app: Application) : AndroidViewModel(app) {
     private var profiles by mutableStateOf(
         JSONArray(calibration.getString("profiles", "[]")).let { list -> List(list.length(), list::getJSONObject) },
     )
-    val calibrationLabels get() = profiles.map { "Lens ${it.getString("physical_id")} · ${it.getInt("width")} × ${it.getInt("height")}" }
+    val calibrationLabels get() = profiles.map { profile ->
+        val id = profile.getString("physical_id")
+        val lens = camera.lenses.firstOrNull { it.physicalId == id }?.let { "${it.label}× lens" } ?: "Lens $id"
+        "$lens (${profile.getInt("width")} × ${profile.getInt("height")})"
+    }
     val previewSize = camera.previewSize
     val scan = camera.scan
     val pendingWriteCount = camera.pendingWriteCount
