@@ -204,6 +204,9 @@ sealed interface ActiveMode {
 }
 
 @Immutable
+class Scan(val width: Int, val height: Int, val rotation: Int, val aspect: Float, val points: FloatArray, val tracked: Int)
+
+@Immutable
 data class CaptureHudState(
     val mode: ActiveMode = ActiveMode.Camera,
     val elapsedMs: Long = 0L,

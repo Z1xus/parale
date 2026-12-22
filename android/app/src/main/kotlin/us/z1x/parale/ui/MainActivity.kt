@@ -180,6 +180,7 @@ class MainActivity : ComponentActivity() {
                                     hud,
                                     pendingWriteCount.collectAsState().value,
                                     previewSize.collectAsState().value,
+                                    scan.collectAsState(),
                                     state,
                                     progress,
                                     export,

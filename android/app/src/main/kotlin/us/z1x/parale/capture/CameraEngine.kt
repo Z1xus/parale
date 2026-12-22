@@ -45,6 +45,7 @@ import kotlinx.coroutines.flow.update
 import us.z1x.parale.bridge.NativeBridge
 import us.z1x.parale.core.PhotoFormat
 import us.z1x.parale.core.PreviewSize
+import us.z1x.parale.core.Scan
 import us.z1x.parale.core.SessionFiles
 import us.z1x.parale.core.SettingsState
 import us.z1x.parale.core.ShotRecord
@@ -96,6 +97,10 @@ class CameraEngine(
 
     @Volatile private var firstPreview: CaptureResult? = null
 
+    @Volatile private var sensorRotation = 90
+
+    @Volatile private var sensorAspect = 4f / 3f
+
     internal val guidance get() = tracker?.hint
     private val encoderHandler = Handler(HandlerThread("parale-encoder").apply { start() }.looper)
     private val workers = ThreadPoolExecutor(2, 2, 30, TimeUnit.SECONDS, LinkedBlockingQueue()).apply { allowCoreThreadTimeOut(true) }
@@ -110,6 +115,7 @@ class CameraEngine(
     private val liveBytesFlow = MutableStateFlow(0L)
     private val pendingFlow = MutableStateFlow(0)
     private val previewSizeFlow = MutableStateFlow(Size(1440, 1080))
+    private val scanFlow = MutableStateFlow<Scan?>(null)
 
     val lenses get() = catalog.lenses
     val specs get() = catalog.specs
@@ -118,6 +124,7 @@ class CameraEngine(
     val liveVideoBytesEstimate: StateFlow<Long> = liveBytesFlow.asStateFlow()
     val pendingWriteCount: StateFlow<Int> = pendingFlow.asStateFlow()
     val previewSize: StateFlow<Size> = previewSizeFlow.asStateFlow()
+    val scan: StateFlow<Scan?> = scanFlow.asStateFlow()
 
     private var settings = SettingsState()
     private sealed interface Device {
@@ -295,7 +302,7 @@ class CameraEngine(
                 val camera = if (physical == null) index else specs.indexOfFirst { spec -> spec.physicalId == physical }
                 if (camera < 0) return@use
                 try {
-                    current.accept(y.buffer, it.width, it.height, y.rowStride, it.timestamp, camera, analysisLimit.current())
+                    current.accept(y.buffer, it.width, it.height, y.rowStride, it.timestamp, camera, sensorRotation, sensorAspect, analysisLimit.current())
                 } catch (_: java.io.IOException) {
                     tracker = null
                     runCatching { current.close() }
@@ -306,7 +313,7 @@ class CameraEngine(
     internal fun startTracking(files: SessionFiles) {
         analysisHandler.post {
             runCatching { tracker?.close() }
-            tracker = FrameTracker(files.tracks)
+            tracker = FrameTracker(files.tracks, scanFlow)
         }
     }
 
@@ -360,6 +367,7 @@ class CameraEngine(
                 return@post continuation.resume(null)
             }
             activeFlow.value = index
+            scanFlow.value = null
             clearFocus()
             if (lens?.cameraId == device?.id && stream is Stream.Still) {
                 if (!setRepeating()) {
@@ -389,13 +397,17 @@ class CameraEngine(
             val active = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return@post
             val x = normX.coerceIn(0f, 1f)
             val y = normY.coerceIn(0f, 1f)
-            val (u, v) =
+            val (pu, pv) =
                 when (c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90) {
                     90 -> y to 1f - x
                     180 -> 1f - x to 1f - y
                     270 -> 1f - y to x
                     else -> x to y
                 }
+            val preview = previewSizeFlow.value
+            val ratio = preview.width.toFloat() * active.height() / (preview.height.toFloat() * active.width())
+            val u = 0.5f + (pu - 0.5f) * min(1f, ratio)
+            val v = 0.5f + (pv - 0.5f) * min(1f, 1f / ratio)
             val side = (min(active.width(), active.height()) * 0.12f).toInt().coerceAtLeast(16)
             val left = ((u * active.width()).toInt() - side / 2).coerceIn(0, active.width() - side)
             val top = ((v * active.height()).toInt() - side / 2).coerceIn(0, active.height() - side)
@@ -682,8 +694,10 @@ class CameraEngine(
         if (stream != Stream.Idle || tex.isReleased) return
         val c = catalog.chars(d.id) ?: return
         val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
+        sensorRotation = c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         val active = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
         val aspect = if (active != null && active.height() > 0) active.width().toFloat() / active.height() else 4f / 3f
+        sensorAspect = aspect
         val previews = map.getOutputSizes(SurfaceTexture::class.java).orEmpty()
         val preview = pick(previews, aspect, viewLong, 1920 * 1440)
         val compact = pick(previews, aspect, 960, 1280 * 960)

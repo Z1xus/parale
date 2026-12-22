@@ -1,6 +1,7 @@
 package us.z1x.parale.ui
 
 import android.graphics.Matrix
+import android.graphics.Paint
 import android.graphics.SurfaceTexture
 import android.opengl.GLSurfaceView
 import android.util.Size as AndroidSize
@@ -74,6 +75,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Color
@@ -86,8 +88,10 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.takeOrElse
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -111,6 +115,7 @@ import us.z1x.parale.core.ExportProgress
 import us.z1x.parale.core.FinishProgress
 import us.z1x.parale.core.FinishStage
 import us.z1x.parale.core.LensOption
+import us.z1x.parale.core.Scan
 import us.z1x.parale.core.SessionSummary
 import us.z1x.parale.core.SettingsState
 import us.z1x.parale.ui.theme.ChipTone
@@ -222,6 +227,7 @@ fun CaptureScreen(
     hud: CaptureHudState,
     pendingWriteCount: Int,
     previewSize: AndroidSize,
+    scan: State<Scan?>,
     settings: SettingsState,
     finish: FinishProgress,
     export: ExportProgress,
@@ -281,17 +287,25 @@ fun CaptureScreen(
             },
         )
         Box(
-            Modifier.fillMaxSize().pointerInput(locked) {
+            Modifier.fillMaxSize().pointerInput(locked, previewSize) {
+                fun focus(
+                    at: Offset,
+                    lock: Boolean,
+                ) {
+                    val fit = cover(size.width.toFloat(), size.height.toFloat(), previewSize)
+                    onFocus(0.5f + (at.x / size.width - 0.5f) / fit.width, 0.5f + (at.y / size.height - 0.5f) / fit.height, lock)
+                }
                 detectTapGestures(
-                    onTap = { if (locked) onUnlockAeAf() else onFocus(it.x / size.width, it.y / size.height, false) },
-                    onLongPress = { onFocus(it.x / size.width, it.y / size.height, true) },
+                    onTap = { if (locked) onUnlockAeAf() else focus(it, false) },
+                    onLongPress = { focus(it, true) },
                 )
             },
         )
         CompositionLocalProvider(LocalBackdropLayer provides if (hud.arCoreActive) null else layer) {
             Flash(hud.flashTick)
             Box(Modifier.fillMaxSize().graphicsLayer { alpha = intro.value }) {
-                FocusReticle(hud.focusPointX, hud.focusPointY, locked)
+                if (hud.mode == ActiveMode.Camera) ScanPoints(scan, previewSize)
+                FocusReticle(hud.focusPointX, hud.focusPointY, locked, previewSize)
                 Row(
                     Modifier.align(Alignment.TopStart).fillMaxWidth().safeDrawingPadding().padding(horizontal = 16.dp, vertical = 12.dp),
                     Arrangement.spacedBy(8.dp),
@@ -450,10 +464,54 @@ private fun Flash(tick: Long) {
 }
 
 @Composable
+private fun ScanPoints(
+    scan: State<Scan?>,
+    previewSize: AndroidSize,
+) {
+    Box(
+        Modifier.fillMaxSize().drawWithCache {
+            val fit = cover(size.width, size.height, previewSize)
+            val transform = Matrix()
+            var xy = FloatArray(0)
+            fun dots(color: Color, width: Dp) = Paint().apply {
+                this.color = color.toArgb()
+                strokeWidth = width.toPx()
+                strokeCap = Paint.Cap.ROUND
+                isAntiAlias = true
+            }
+            val faint = dots(Color.White.copy(alpha = 0.3f), 1.5.dp)
+            val halo = dots(Color.Black.copy(alpha = 0.25f), 4.5.dp)
+            val dot = dots(Color.White.copy(alpha = 0.8f), 2.5.dp)
+            onDrawBehind {
+                val s = scan.value ?: return@onDrawBehind
+                val count = s.points.size
+                if (count == 0) return@onDrawBehind
+                if (xy.size < count) xy = FloatArray(count)
+                val frame = s.width / (s.height * s.aspect)
+                val preview = previewSize.width / (previewSize.height * s.aspect)
+                transform.setScale(1f / s.width, 1f / s.height)
+                transform.postTranslate(-0.5f, -0.5f)
+                transform.postScale(minOf(1f, frame) / minOf(1f, preview), minOf(1f, 1f / frame) / minOf(1f, 1f / preview))
+                transform.postRotate(s.rotation.toFloat())
+                transform.postScale(size.width * fit.width, size.height * fit.height)
+                transform.postTranslate(size.width / 2, size.height / 2)
+                transform.mapPoints(xy, 0, s.points, 0, count / 2)
+                val tracked = 2 * s.tracked
+                val canvas = drawContext.canvas.nativeCanvas
+                canvas.drawPoints(xy, tracked, count - tracked, faint)
+                canvas.drawPoints(xy, 0, tracked, halo)
+                canvas.drawPoints(xy, 0, tracked, dot)
+            }
+        },
+    )
+}
+
+@Composable
 private fun FocusReticle(
     x: Float,
     y: Float,
     locked: Boolean,
+    previewSize: AndroidSize,
 ) {
     val pop = remember { Animatable(0f) }
     val fade = remember { Animatable(0f) }
@@ -471,8 +529,9 @@ private fun FocusReticle(
         }
     }
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val focusX = maxWidth * x
-        val focusY = maxHeight * y
+        val fit = cover(maxWidth.value, maxHeight.value, previewSize)
+        val focusX = maxWidth * (0.5f + (x - 0.5f) * fit.width)
+        val focusY = maxHeight * (0.5f + (y - 0.5f) * fit.height)
         val lockX = focusX.coerceIn(16.dp, maxWidth - 16.dp) - focusX
         val lockY = if (focusY + 64.dp > maxHeight) (-53).dp else 53.dp
         Box(
@@ -923,16 +982,23 @@ private fun Thumb(path: String) {
     }
 }
 
+private fun cover(
+    width: Float,
+    height: Float,
+    buffer: AndroidSize,
+): Size {
+    val bw = if (buffer.height > 0 && buffer.width > 0) buffer.height.toFloat() else 3f
+    val bh = if (buffer.height > 0 && buffer.width > 0) buffer.width.toFloat() else 4f
+    return Size(maxOf(1f, height * bw / bh / width), maxOf(1f, width * bh / bw / height))
+}
+
 private fun TextureView.crop(
     width: Int,
     height: Int,
     buffer: AndroidSize,
 ) {
-    val bw = if (buffer.height > 0 && buffer.width > 0) buffer.height.toFloat() else 3f
-    val bh = if (buffer.height > 0 && buffer.width > 0) buffer.width.toFloat() else 4f
-    val sx = maxOf(1f, height * bw / bh / width)
-    val sy = maxOf(1f, width * bh / bw / height)
-    setTransform(Matrix().apply { setScale(sx, sy, width / 2f, height / 2f) })
+    val scale = cover(width.toFloat(), height.toFloat(), buffer)
+    setTransform(Matrix().apply { setScale(scale.width, scale.height, width / 2f, height / 2f) })
 }
 
 private fun FinishStage.label() = when (this) {

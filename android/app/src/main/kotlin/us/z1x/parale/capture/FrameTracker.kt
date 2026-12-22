@@ -5,11 +5,13 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import us.z1x.parale.bridge.NativeBridge
+import us.z1x.parale.core.Scan
 
-internal class FrameTracker(private val file: File) : AutoCloseable {
+internal class FrameTracker(private val file: File, private val scan: MutableStateFlow<Scan?>) : AutoCloseable {
     private val handle = NativeBridge.createTracker()
     private val cost = AnalysisCost(5_000_000L)
     private val values = FloatArray(31 + 3 * AnalysisLevel.HIGH.points)
@@ -36,9 +38,10 @@ internal class FrameTracker(private val file: File) : AutoCloseable {
         synchronized(recent) { recent.clear() }
         hint = null
         previousHint = null
+        scan.value = null
     }
 
-    fun accept(y: ByteBuffer, width: Int, height: Int, stride: Int, time: Long, lens: Int, limit: AnalysisLevel?) {
+    fun accept(y: ByteBuffer, width: Int, height: Int, stride: Int, time: Long, lens: Int, rotation: Int, aspect: Float, limit: AnalysisLevel?) {
         if (handle == 0L || limit == null) {
             if (lastTime != 0L) reset()
             return
@@ -50,7 +53,10 @@ internal class FrameTracker(private val file: File) : AutoCloseable {
         if (!reset && delta < level.intervalNs) return
         val start = System.nanoTime()
         val count = NativeBridge.track(handle, y, width, height, stride, reset, level.trackingEdge, level.points, values)
-        if (count < 0) return
+        if (count < 0) {
+            scan.value = null
+            return
+        }
         cost.record(System.nanoTime() - start, level)
         if (reset) group++
         lastLevel = level
@@ -58,12 +64,17 @@ internal class FrameTracker(private val file: File) : AutoCloseable {
         lastLens = lens
         var matches = 0
         var maxId = highestId
+        val points = FloatArray(2 * count)
+        var fresh = count
         for (i in 0 until count) {
             val id = values[31 + 3 * i].toInt()
-            if (!reset && id <= highestId) matches++
+            val slot = if (!reset && id <= highestId) matches++ else --fresh
+            points[2 * slot] = values[32 + 3 * i]
+            points[2 * slot + 1] = values[33 + 3 * i]
             maxId = maxOf(maxId, id)
         }
         highestId = maxId
+        scan.value = Scan(width, height, rotation, aspect, points, matches)
         val key = reset || time - lastKey >= 2_000_000_000L ||
             (time - lastKey >= 350_000_000L && matches >= 12 && values[3] > 2f)
         if (key) lastKey = time
@@ -112,6 +123,7 @@ internal class FrameTracker(private val file: File) : AutoCloseable {
     }
 
     override fun close() {
+        scan.value = null
         if (handle != 0L) NativeBridge.freeTracker(handle)
         stream?.close()
     }

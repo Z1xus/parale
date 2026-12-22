@@ -117,6 +117,7 @@ class SessionController(app: Application) : AndroidViewModel(app) {
     )
     val calibrationLabels get() = profiles.map { "Lens ${it.getString("physical_id")} · ${it.getInt("width")} × ${it.getInt("height")}" }
     val previewSize = camera.previewSize
+    val scan = camera.scan
     val pendingWriteCount = camera.pendingWriteCount
     var recovery by mutableStateOf<FinishProgress?>(null)
         private set
