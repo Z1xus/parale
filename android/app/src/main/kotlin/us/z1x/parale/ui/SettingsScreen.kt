@@ -176,7 +176,7 @@ fun SettingsScreen(
             ) {
                 val multiple = calibration.size > 1
                 val label = if (multiple) "Lens profiles" else "Lens profile"
-                val detail = if (multiple) "${calibration.size} imported" else calibration.firstOrNull() ?: "Built-in"
+                val detail = if (multiple) "${calibration.size} saved" else calibration.firstOrNull() ?: "Built-in"
                 ItemLabel(label, detail, supportingMono = true)
                 if (calibration.isNotEmpty()) {
                     val remove = if (multiple) "Remove all profiles" else "Remove profile"
@@ -188,6 +188,13 @@ fun SettingsScreen(
                 ItemLabel("Scale marker", "ArUco 4x4 side")
                 MillimeterField(settings.markerSizeMm) { v -> onChange { it.copy(markerSizeMm = v) } }
             }
+            Text(
+                "Parale uses the camera’s lens data for each shot when available.\n" +
+                    "For a custom profile, set the size of an ArUco 4x4_50 ID 0 marker. Take 10+ photos with one lens at different positions and angles.",
+                Modifier.padding(start = 20.dp, end = 20.dp, top = 10.dp),
+                colors.dim,
+                style = MaterialTheme.typography.bodySmall,
+            )
 
             SectionHeading("Archive")
             GroupedItem(0, 4, onClick = { picker.launch(null) }, onLongClick = if (custom) resetFolder else null) {

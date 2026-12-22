@@ -134,7 +134,7 @@ class SessionStore(context: Context, private val scope: CoroutineScope) {
         envSamples: Long,
         imuDropped: Long,
         progress: (FinishProgress) -> Unit,
-    ): SessionSummary = with(snapshot) {
+    ): Pair<SessionSummary, JSONObject?> = with(snapshot) {
         val workDir = files.dir
         val sessionId = files.id
         val part = File(files.archive.path + ".part")
@@ -150,7 +150,7 @@ class SessionStore(context: Context, private val scope: CoroutineScope) {
             progress(FinishProgress(FinishStage.WRITING_INDEX, detail = "Compressing sensor data"))
 
             val entries = shots.sortedBy { it.timestampNs }.json { shotJson(it, workDir) }
-            val analysis = indexShots(entries)
+            val (analysis, profile) = indexShots(entries)
             val tracks = gzip(files.tracks)
             val imu = gzip(files.imu).also { advance("Compressing sensor data") }
             val env = gzip(files.env).also { advance("Compressing sensor data") }
@@ -299,7 +299,7 @@ class SessionStore(context: Context, private val scope: CoroutineScope) {
             writeAtomic(files.meta, metaJson(summary).toString())
             if (!part.renameTo(zip)) throw IOException("Couldn't save the archive")
             workDir.deleteRecursively()
-            summary
+            summary to profile
         } finally {
             part.delete()
         }

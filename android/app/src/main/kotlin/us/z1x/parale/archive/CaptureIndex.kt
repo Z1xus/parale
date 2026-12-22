@@ -4,9 +4,10 @@ import java.io.File
 import org.json.JSONArray
 import org.json.JSONObject
 import us.z1x.parale.capture.calibrate
+import us.z1x.parale.capture.lensProfile
 import us.z1x.parale.core.writeAtomic
 
-internal fun Snapshot.indexShots(entries: JSONArray): JSONObject {
+internal fun Snapshot.indexShots(entries: JSONArray): Pair<JSONObject, JSONObject?> {
     val observations = mutableMapOf<String, JSONObject>()
     val references = JSONArray()
     val planes = JSONArray()
@@ -57,12 +58,10 @@ internal fun Snapshot.indexShots(entries: JSONArray): JSONObject {
     }
     val size = captureSettings.optDouble("marker_size_mm", 0.0).toFloat()
     val candidate = File(files.dir, "calibration_candidate.json")
-    if (references.length() >= 10) {
-        val result = runCatching { calibrate(shots, size, observations) }.getOrNull()
-        if (result != null) writeAtomic(candidate, result.toString())
-    }
+    val fit = if (references.length() >= 10) runCatching { calibrate(shots, size, observations) }.getOrNull() else null
+    if (fit != null) writeAtomic(candidate, fit.toString())
     val selected = rankedShots(entries)
-    return JSONObject()
+    val analysis = JSONObject()
         .put("recommended_shots", JSONArray(selected.take(8).map { it.getString("id") }))
         .put("marker_views", references)
         .put("metric_plane_views", planes)
@@ -76,7 +75,8 @@ internal fun Snapshot.indexShots(entries: JSONArray): JSONObject {
             else -> "unverified"
         })
         .put("profiles_file", files.calibration.takeIf { it.isFile }?.name)
-        .put("calibration_candidate", candidate.takeIf { it.isFile }?.name)
+        .put("calibration_candidate", fit?.let { candidate.name })
+    return analysis to fit?.let(::lensProfile)
 }
 
 internal fun rankedShots(entries: JSONArray): List<JSONObject> {

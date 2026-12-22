@@ -242,6 +242,7 @@ fun CaptureScreen(
     onDiscard: () -> Unit,
     onSave: (SessionSummary) -> Unit,
     onShare: (SessionSummary) -> Unit,
+    onSaveProfile: (() -> Unit)?,
     onDone: () -> Unit,
 ) {
     val c = LocalParaleColors.current
@@ -359,7 +360,7 @@ fun CaptureScreen(
             }
             FinishOverlay(finish, onDone)
             if (finish.stage == FinishStage.DONE && session != null) {
-                ExportSheet(session, export, onSave, onShare, onDone)
+                ExportSheet(session, export, onSave, onShare, onSaveProfile, onDone)
             }
         }
     }
@@ -875,6 +876,7 @@ private fun ExportSheet(
     export: ExportProgress,
     onSave: (SessionSummary) -> Unit,
     onShare: (SessionSummary) -> Unit,
+    onSaveProfile: (() -> Unit)?,
     onDone: () -> Unit,
 ) {
     GlassSheet(onDone) {
@@ -901,6 +903,9 @@ private fun ExportSheet(
                         iconRes = R.drawable.ic_download,
                     )
                 }
+            }
+            if (onSaveProfile != null) {
+                GlassPillButton("Save lens profile", onSaveProfile, Modifier.fillMaxWidth(), PillStyle.Tonal, R.drawable.ic_camera)
             }
             Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp)) {
                 GlassPillButton("Share", { onShare(session) }, Modifier.weight(1f), PillStyle.Tonal, R.drawable.ic_share)

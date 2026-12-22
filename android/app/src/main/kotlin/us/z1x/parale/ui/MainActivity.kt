@@ -200,6 +200,7 @@ class MainActivity : ComponentActivity() {
                                     onDiscard = ::discard,
                                     onSave = ::save,
                                     onShare = { exporter.shareSession(this@MainActivity, it) },
+                                    onSaveProfile = onSaveProfile,
                                     onDone = ::done,
                                 )
                         }

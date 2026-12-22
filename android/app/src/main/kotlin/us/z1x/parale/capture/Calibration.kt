@@ -37,6 +37,10 @@ internal fun readCalibration(input: InputStream): JSONObject {
         val range = source.getJSONArray("focus_diopters")
         require(range.length() == 2 && range.getDouble(0) in 0.0..range.getDouble(1) && range.getDouble(1).isFinite())
     }
+    return lensProfile(source)
+}
+
+internal fun lensProfile(source: JSONObject): JSONObject {
     val keys = arrayOf("device_model", "physical_id", "width", "height", "intrinsics_px", "distortion_5", "focus_diopters")
     val profile = JSONObject(source, keys)
     for (field in listOf("rms_px", "focal_std_px")) {

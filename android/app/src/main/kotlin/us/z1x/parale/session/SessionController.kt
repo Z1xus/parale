@@ -55,7 +55,7 @@ private sealed interface SessionState {
     data object Starting : SessionState
     class Active(val run: Capture) : SessionState
     class Finishing(val progress: FinishProgress) : SessionState
-    class Finished(val summary: SessionSummary) : SessionState
+    class Finished(val summary: SessionSummary, val profile: JSONObject? = null) : SessionState
     class Failed(val message: String) : SessionState
     data object Discarding : SessionState
 }
@@ -154,15 +154,30 @@ class SessionController(app: Application) : AndroidViewModel(app) {
         if (visible && state == SessionState.Inactive) camera.preWarmOpen()
     }
 
+    val onSaveProfile: (() -> Unit)?
+        get() {
+            val finished = state as? SessionState.Finished ?: return null
+            val profile = finished.profile ?: return null
+            return {
+                saveProfile(profile)
+                state = SessionState.Finished(finished.summary)
+                message = "Lens profile saved"
+            }
+        }
+
+    private fun saveProfile(value: JSONObject) {
+        val fields = listOf("physical_id", "width", "height", "focus_diopters")
+        profiles = listOf(value) + profiles.filterNot { saved -> fields.all { saved.optString(it) == value.optString(it) } }
+        calibration.edit { putString("profiles", JSONArray(profiles).toString()) }
+    }
+
     fun importCalibration(uri: Uri) = serial {
         try {
             val value = withContext(Dispatchers.IO) {
                 val stream = requireNotNull(getApplication<Application>().contentResolver.openInputStream(uri))
                 stream.use(::readCalibration)
             }
-            val fields = listOf("physical_id", "width", "height", "focus_diopters")
-            profiles = listOf(value) + profiles.filterNot { saved -> fields.all { saved.optString(it) == value.optString(it) } }
-            calibration.edit { putString("profiles", JSONArray(profiles).toString()) }
+            saveProfile(value)
         } catch (_: Exception) {
             message = "Select a Parale calibration for this device"
         }
@@ -480,10 +495,10 @@ class SessionController(app: Application) : AndroidViewModel(app) {
                 state = SessionState.Inactive
                 return
             }
-            val summary = store.finishSession(final, end, stats.imuSamples, stats.envSamples, stats.dropped) { update ->
+            val (summary, profile) = store.finishSession(final, end, stats.imuSamples, stats.envSamples, stats.dropped) { update ->
                 scope.launch { if (state is SessionState.Finishing) state = SessionState.Finishing(update) }
             }
-            state = SessionState.Finished(summary)
+            state = SessionState.Finished(summary, profile)
             if (run.settings.autoSaveOnFinish) save(summary)
         } catch (e: Exception) {
             camera.closeCamera()
