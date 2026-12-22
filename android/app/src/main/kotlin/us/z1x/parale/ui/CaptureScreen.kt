@@ -60,10 +60,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.LongState
+import androidx.compose.runtime.MutableLongState
 import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -106,6 +110,7 @@ import androidx.compose.ui.unit.coerceIn
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import us.z1x.parale.R
@@ -273,11 +278,13 @@ fun CaptureScreen(
     val spin = animateFloatAsState(turn, spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessLow))
     val idle = !hud.isRecordingVideo
     val session = finish.outputSession
+    val previewTime = remember { mutableLongStateOf(0L) }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         Viewfinder(
             (hud.mode as? ActiveMode.Depth)?.generation,
             previewSize,
+            previewTime,
             onSurfaceReady,
             onSurfaceDestroyed,
             onGlSurfaceCreated,
@@ -304,7 +311,7 @@ fun CaptureScreen(
         CompositionLocalProvider(LocalBackdropLayer provides if (hud.arCoreActive) null else layer) {
             Flash(hud.flashTick)
             Box(Modifier.fillMaxSize().graphicsLayer { alpha = intro.value }) {
-                if (hud.mode == ActiveMode.Camera) ScanPoints(scan, previewSize)
+                if (hud.mode == ActiveMode.Camera) ScanPoints(scan, previewTime, previewSize)
                 FocusReticle(hud.focusPointX, hud.focusPointY, locked, previewSize)
                 Row(
                     Modifier.align(Alignment.TopStart).fillMaxWidth().safeDrawingPadding().padding(horizontal = 16.dp, vertical = 12.dp),
@@ -397,6 +404,7 @@ fun CaptureScreen(
 private fun Viewfinder(
     depthGeneration: Long?,
     previewSize: AndroidSize,
+    previewTime: MutableLongState,
     onSurfaceReady: (SurfaceTexture, Int, Int) -> Unit,
     onSurfaceDestroyed: (SurfaceTexture) -> Unit,
     onGlSurfaceCreated: (GLSurfaceView) -> Unit,
@@ -437,7 +445,9 @@ private fun Viewfinder(
                                     return true
                                 }
 
-                                override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+                                override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
+                                    previewTime.longValue = surface.timestamp
+                                }
                             }
                     }
                 },
@@ -466,8 +476,20 @@ private fun Flash(tick: Long) {
 @Composable
 private fun ScanPoints(
     scan: State<Scan?>,
+    previewTime: LongState,
     previewSize: AndroidSize,
 ) {
+    val frame =
+        remember(scan, previewTime) {
+            derivedStateOf {
+                val s = scan.value ?: return@derivedStateOf null
+                val shown = previewTime.longValue
+                if (abs(shown - s.timestampNs) > 10_000_000_000L) return@derivedStateOf s
+                var f = s
+                while (f.timestampNs > shown) f = f.previous ?: return@derivedStateOf null
+                f.takeIf { shown - it.timestampNs <= 2 * it.intervalNs + 50_000_000L }
+            }
+        }
     Box(
         Modifier.fillMaxSize().drawWithCache {
             val fit = cover(size.width, size.height, previewSize)
@@ -479,28 +501,31 @@ private fun ScanPoints(
                 strokeCap = Paint.Cap.ROUND
                 isAntiAlias = true
             }
-            val faint = dots(Color.White.copy(alpha = 0.3f), 1.5.dp)
-            val halo = dots(Color.Black.copy(alpha = 0.25f), 4.5.dp)
-            val dot = dots(Color.White.copy(alpha = 0.8f), 2.5.dp)
+            val fresh = dots(Color.White.copy(alpha = 0.2f), 1.5.dp)
+            val halo = dots(Color.Black.copy(alpha = 0.22f), 4.5.dp)
+            val settling = dots(Color.White.copy(alpha = 0.5f), 2.dp)
+            val steady = dots(Color.White.copy(alpha = 0.85f), 2.5.dp)
             onDrawBehind {
-                val s = scan.value ?: return@onDrawBehind
-                val count = s.points.size
+                val s = frame.value ?: return@onDrawBehind
+                val count = s.ages.size
                 if (count == 0) return@onDrawBehind
-                if (xy.size < count) xy = FloatArray(count)
+                if (xy.size < 2 * count) xy = FloatArray(2 * count)
                 val frame = s.width / (s.height * s.aspect)
                 val preview = previewSize.width / (previewSize.height * s.aspect)
-                transform.setScale(1f / s.width, 1f / s.height)
-                transform.postTranslate(-0.5f, -0.5f)
+                transform.setTranslate(0.5f - s.width / 2f, 0.5f - s.height / 2f)
+                transform.postScale(1f / s.width, 1f / s.height)
                 transform.postScale(minOf(1f, frame) / minOf(1f, preview), minOf(1f, 1f / frame) / minOf(1f, 1f / preview))
                 transform.postRotate(s.rotation.toFloat())
                 transform.postScale(size.width * fit.width, size.height * fit.height)
                 transform.postTranslate(size.width / 2, size.height / 2)
-                transform.mapPoints(xy, 0, s.points, 0, count / 2)
-                val tracked = 2 * s.tracked
+                transform.mapPoints(xy, 0, s.points, 0, count)
+                val held = 2 * s.ages.count { it >= 4 }
+                val tracked = 2 * s.ages.count { it >= 2 }
                 val canvas = drawContext.canvas.nativeCanvas
-                canvas.drawPoints(xy, tracked, count - tracked, faint)
+                canvas.drawPoints(xy, tracked, 2 * count - tracked, fresh)
                 canvas.drawPoints(xy, 0, tracked, halo)
-                canvas.drawPoints(xy, 0, tracked, dot)
+                canvas.drawPoints(xy, held, tracked - held, settling)
+                canvas.drawPoints(xy, 0, held, steady)
             }
         },
     )

@@ -3,27 +3,125 @@ const std = @import("std");
 const cells = 192;
 const edge = 640;
 pub const header = 4 + 9 * 3;
-pub const Output = [header + cells * 3]f32;
+pub const Output = [header + cells * 4]f32;
 
 const Point = struct {
     x: usize,
     y: usize,
-    id: u24 = 0,
+    dx: f32 = 0,
+    dy: f32 = 0,
+
+    fn u(p: Point) f32 {
+        return @as(f32, @floatFromInt(p.x)) + p.dx;
+    }
+
+    fn v(p: Point) f32 {
+        return @as(f32, @floatFromInt(p.y)) + p.dy;
+    }
 
     fn distanceSquared(a: Point, b: Point, sx: f32, sy: f32) f32 {
-        const dx = @as(f32, @floatFromInt(@max(a.x, b.x) - @min(a.x, b.x))) * sx;
-        const dy = @as(f32, @floatFromInt(@max(a.y, b.y) - @min(a.y, b.y))) * sy;
+        const dx = (a.u() - b.u()) * sx;
+        const dy = (a.v() - b.v()) * sy;
         return dx * dx + dy * dy;
     }
 };
 
 const Image = struct { data: []u8, w: usize, h: usize };
 
+const Track = struct {
+    point: Point,
+    id: u24,
+    age: u8 = 1,
+    patch: [100]u8 = undefined,
+
+    fn start(img: Image, p: Point, id: u24) Track {
+        var track = Track{ .point = p, .id = id };
+        for (0..10) |y| {
+            const row = img.data[(p.y + y - 5) * img.w + p.x - 5 ..];
+            @memcpy(track.patch[y * 10 ..][0..10], row[0..10]);
+        }
+        return track;
+    }
+
+    fn locate(t: *const Track, img: Image, shift: Shift) ?Point {
+        const x = @as(i32, @intCast(t.point.x)) + shift.dx;
+        const y = @as(i32, @intCast(t.point.y)) + shift.dy;
+        if (x < 7 or y < 7 or x + 7 > img.w or y + 7 > img.h) return null;
+        var best: i32 = std.math.maxInt(i32);
+        var p: Point = undefined;
+        for (@intCast(y - 2)..@intCast(y + 3)) |v| {
+            for (@intCast(x - 2)..@intCast(x + 3)) |u| {
+                var sum: i32 = 0;
+                var sq: i32 = 0;
+                for (1..9) |j| {
+                    const row = img.data[(v + j - 5) * img.w + u - 5 ..];
+                    for (1..9) |i| {
+                        const d = @as(i32, t.patch[j * 10 + i]) - row[i];
+                        sum += d;
+                        sq += d * d;
+                    }
+                }
+                const error2 = sq * 64 - sum * sum;
+                if (error2 < best) {
+                    p = .{ .x = u, .y = v };
+                    best = error2;
+                }
+            }
+        }
+        return t.refine(img, p);
+    }
+
+    fn refine(t: *const Track, img: Image, p: Point) ?Point {
+        const a = &t.patch;
+        const b = img.data[(p.y - 5) * img.w + p.x - 5 ..];
+        var xx: i32 = 0;
+        var xy: i32 = 0;
+        var yy: i32 = 0;
+        var xe: i32 = 0;
+        var ye: i32 = 0;
+        var ee: i32 = 0;
+        var sum: i32 = 0;
+        var gx: i32 = 0;
+        var gy: i32 = 0;
+        for (1..9) |y| {
+            for (1..9) |x| {
+                const i = y * 10 + x;
+                const j = y * img.w + x;
+                const dx = @as(i32, a[i + 1]) - a[i - 1] + b[j + 1] - b[j - 1];
+                const dy = @as(i32, a[i + 10]) - a[i - 10] + b[j + img.w] - b[j - img.w];
+                const e = @as(i32, a[i]) - b[j];
+                xx += dx * dx;
+                xy += dx * dy;
+                yy += dy * dy;
+                xe += dx * e;
+                ye += dy * e;
+                ee += e * e;
+                sum += e;
+                gx += dx;
+                gy += dy;
+            }
+        }
+        const hxx: f32 = @floatFromInt(xx - @divTrunc(gx * gx, 64));
+        const hxy: f32 = @floatFromInt(xy - @divTrunc(gx * gy, 64));
+        const hyy: f32 = @floatFromInt(yy - @divTrunc(gy * gy, 64));
+        const det = hxx * hyy - hxy * hxy;
+        if (det <= 15000 * (hxx + hyy)) return null;
+        const ex: f32 = @floatFromInt(xe - @divTrunc(gx * sum, 64));
+        const ey: f32 = @floatFromInt(ye - @divTrunc(gy * sum, 64));
+        const dx = 4 * (hyy * ex - hxy * ey) / det;
+        const dy = 4 * (hxx * ey - hxy * ex) / det;
+        if (@abs(dx) > 1.2 or @abs(dy) > 1.2) return null;
+        const error2: f32 = @floatFromInt(ee - @divTrunc(sum * sum, 64));
+        if (error2 - (ex * dx + ey * dy) / 4 > 480 + (hxx + hyy) * 0.01) return null;
+        return .{ .x = p.x, .y = p.y, .dx = dx, .dy = dy };
+    }
+};
+
 const Frame = struct {
     const area = edge * edge;
     pixels: [area + area / 4 + area / 16]u8,
     levels: [3]Image,
-    points: [cells]Point,
+    tracks: [cells]Track,
     count: usize,
 
     fn build(f: *Frame, src: []const u8, src_w: usize, src_h: usize, stride: usize, w: usize, h: usize) void {
@@ -96,7 +194,7 @@ fn corner(img: Image, cell: usize, cols: usize, rows: usize) ?Point {
     const y0 = @max((cell / cols * img.h + rows - 1) / rows, 16);
     const x1 = @min(((cell % cols + 1) * img.w + cols - 1) / cols, img.w - 16);
     const y1 = @min(((cell / cols + 1) * img.h + rows - 1) / rows, img.h - 16);
-    var best: i64 = 150;
+    var best: i64 = 600;
     var point: ?Point = null;
     var y = y0;
     while (y < y1) : (y += 3) {
@@ -137,7 +235,7 @@ inline fn difference(a: []const u8, b: []const u8, stride: usize) u16 {
 }
 
 fn match(from: *const Frame, to: *const Frame, p: Point) ?Point {
-    var q = Point{ .x = p.x >> 2, .y = p.y >> 2, .id = p.id };
+    var q = Point{ .x = p.x >> 2, .y = p.y >> 2 };
     inline for (.{ 2, 1, 0 }) |i| {
         const img = from.levels[i];
         const x = p.x >> i;
@@ -169,6 +267,40 @@ fn match(from: *const Frame, to: *const Frame, p: Point) ?Point {
     }
     return q;
 }
+
+const Shift = struct {
+    dx: i32,
+    dy: i32,
+
+    fn estimate(p: Point, from: *const Frame, to: *const Frame) ?Shift {
+        const q = match(from, to, p) orelse return null;
+        const back = match(to, from, q) orelse return null;
+        if (back.distanceSquared(p, 1, 1) > 3) return null;
+        return .{
+            .dx = @as(i32, @intCast(q.x)) - @as(i32, @intCast(p.x)),
+            .dy = @as(i32, @intCast(q.y)) - @as(i32, @intCast(p.y)),
+        };
+    }
+
+    fn local(prev: *const Frame, shifts: []const ?Shift, index: usize) ?Shift {
+        const p = prev.tracks[index].point;
+        const radius = @as(f32, @floatFromInt(prev.levels[0].w)) * 0.22;
+        var xs: [cells]i32 = undefined;
+        var ys: [cells]i32 = undefined;
+        var n: usize = 0;
+        for (prev.tracks[0..prev.count], shifts) |*item, maybe| {
+            const shift = maybe orelse continue;
+            if (item.point.distanceSquared(p, 1, 1) > radius * radius) continue;
+            xs[n] = shift.dx;
+            ys[n] = shift.dy;
+            n += 1;
+        }
+        if (n < 3) return shifts[index];
+        std.mem.sort(i32, xs[0..n], {}, std.sort.asc(i32));
+        std.mem.sort(i32, ys[0..n], {}, std.sort.asc(i32));
+        return .{ .dx = xs[n / 2], .dy = ys[n / 2] };
+    }
+};
 
 pub const Tracker = struct {
     frames: [2]Frame = undefined,
@@ -205,18 +337,21 @@ pub const Tracker = struct {
         quality(cur.levels[0], out);
         const sx = @as(f32, @floatFromInt(width)) / @as(f32, @floatFromInt(w));
         const sy = @as(f32, @floatFromInt(height)) / @as(f32, @floatFromInt(h));
-        var grid: [cells]?Point = @splat(null);
+        var occupied: [cells]bool = @splat(false);
         var movement: [cells]f32 = undefined;
         var n: usize = 0;
         if (!reset and t.width == width and t.height == height and t.max_edge == max_edge and t.max_points == max_points) {
-            for (prev.points[0..prev.count]) |p| {
-                const q = match(prev, cur, p) orelse continue;
-                const cell = q.y * rows / h * cols + q.x * cols / w;
-                if (grid[cell] != null) continue;
-                const back = match(cur, prev, q) orelse continue;
-                if (back.distanceSquared(p, 1, 1) > 2) continue;
-                grid[cell] = q;
-                movement[n] = q.distanceSquared(p, sx, sy);
+            var shifts: [cells]?Shift = undefined;
+            for (prev.tracks[0..prev.count], 0..) |*old, i| shifts[i] = Shift.estimate(old.point, prev, cur);
+            for (prev.tracks[0..prev.count], 0..) |*old, i| {
+                const p = old.point;
+                const shift = Shift.local(prev, shifts[0..prev.count], i) orelse continue;
+                const refined = old.locate(cur.levels[0], shift) orelse continue;
+                occupied[refined.y * rows / h * cols + refined.x * cols / w] = true;
+                cur.tracks[n] = old.*;
+                cur.tracks[n].point = refined;
+                cur.tracks[n].age +|= 1;
+                movement[n] = refined.distanceSquared(p, sx, sy);
                 n += 1;
             }
         }
@@ -227,19 +362,25 @@ pub const Tracker = struct {
             const hi = @sqrt(movement[n / 2]);
             out[3] = (lo + hi) * 0.5;
         }
-        cur.count = 0;
-        for (grid[0 .. rows * cols], 0..) |entry, cell| {
-            var p = entry orelse corner(cur.levels[0], cell, cols, rows) orelse continue;
-            if (p.id == 0) {
+        cur.count = n;
+        for (occupied[0 .. rows * cols], 0..) |full, cell| {
+            if (cur.count == max_points) break;
+            if (full) continue;
+            const p = corner(cur.levels[0], cell, cols, rows) orelse continue;
+            for (cur.tracks[0..cur.count]) |*other| {
+                if (p.distanceSquared(other.point, 1, 1) < 144) break;
+            } else {
                 t.id = if (t.id == std.math.maxInt(u24)) 1 else t.id + 1;
-                p.id = t.id;
+                cur.tracks[cur.count] = Track.start(cur.levels[0], p, t.id);
+                cur.count += 1;
             }
-            const offset = header + 3 * cur.count;
-            out[offset] = @floatFromInt(p.id);
-            out[offset + 1] = (@as(f32, @floatFromInt(p.x)) + 0.5) * sx - 0.5;
-            out[offset + 2] = (@as(f32, @floatFromInt(p.y)) + 0.5) * sy - 0.5;
-            cur.points[cur.count] = p;
-            cur.count += 1;
+        }
+        for (cur.tracks[0..cur.count], 0..) |*feature, i| {
+            const offset = header + 3 * i;
+            out[offset] = @floatFromInt(feature.id);
+            out[offset + 1] = (feature.point.u() + 0.5) * sx - 0.5;
+            out[offset + 2] = (feature.point.v() + 0.5) * sy - 0.5;
+            out[header + 3 * cur.count + i] = @floatFromInt(feature.age);
         }
         t.next ^= 1;
         t.width = width;

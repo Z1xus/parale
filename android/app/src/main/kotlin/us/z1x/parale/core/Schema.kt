@@ -204,7 +204,17 @@ sealed interface ActiveMode {
 }
 
 @Immutable
-class Scan(val width: Int, val height: Int, val rotation: Int, val aspect: Float, val points: FloatArray, val tracked: Int)
+data class Scan(
+    val width: Int,
+    val height: Int,
+    val rotation: Int,
+    val aspect: Float,
+    val points: FloatArray,
+    val ages: IntArray,
+    val timestampNs: Long,
+    val intervalNs: Long,
+    val previous: Scan?,
+)
 
 @Immutable
 data class CaptureHudState(

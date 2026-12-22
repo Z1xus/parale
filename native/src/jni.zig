@@ -210,7 +210,7 @@ export fn Java_us_z1x_parale_bridge_NativeBridge_track(
         positive(max_points) orelse return -1,
         &data,
     ) orelse return -1;
-    env.*.*.SetFloatArrayRegion.?(env, out, 0, @intCast(tracking.header + 3 * n), &data);
+    env.*.*.SetFloatArrayRegion.?(env, out, 0, @intCast(tracking.header + 4 * n), &data);
     return @intCast(n);
 }
 

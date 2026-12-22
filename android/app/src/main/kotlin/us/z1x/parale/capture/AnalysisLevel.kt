@@ -8,7 +8,7 @@ import android.os.SystemClock
 internal enum class AnalysisLevel(val trackingEdge: Int, val points: Int, hz: Int, val photoEdge: Int) {
     LOW(320, 64, 5, 512),
     MEDIUM(480, 128, 10, 768),
-    HIGH(640, 192, 15, 1024),
+    HIGH(640, 192, 30, 1024),
     ;
 
     val intervalNs = 1_000_000_000L / hz - 2_000_000L

@@ -14,7 +14,7 @@ import us.z1x.parale.core.Scan
 internal class FrameTracker(private val file: File, private val scan: MutableStateFlow<Scan?>) : AutoCloseable {
     private val handle = NativeBridge.createTracker()
     private val cost = AnalysisCost(5_000_000L)
-    private val values = FloatArray(31 + 3 * AnalysisLevel.HIGH.points)
+    private val values = FloatArray(31 + 4 * AnalysisLevel.HIGH.points)
     private val buffer = ByteBuffer.allocate(32 + values.size * 4).order(ByteOrder.LITTLE_ENDIAN)
     private var stream: BufferedOutputStream? = null
     private var lastTime = 0L
@@ -22,7 +22,6 @@ internal class FrameTracker(private val file: File, private val scan: MutableSta
     private var lastLens = -1
     private var lastLevel: AnalysisLevel? = null
     private var group = 0
-    private var highestId = 0
     private var previousHint: String? = null
     private var hintSince = 0L
     private val recent = ArrayDeque<Frame>()
@@ -62,19 +61,15 @@ internal class FrameTracker(private val file: File, private val scan: MutableSta
         lastLevel = level
         lastTime = time
         lastLens = lens
-        var matches = 0
-        var maxId = highestId
+        val ages = IntArray(count) { values[31 + 3 * count + it].toInt() }
+        val matches = ages.count { it > 1 }
         val points = FloatArray(2 * count)
-        var fresh = count
         for (i in 0 until count) {
-            val id = values[31 + 3 * i].toInt()
-            val slot = if (!reset && id <= highestId) matches++ else --fresh
-            points[2 * slot] = values[32 + 3 * i]
-            points[2 * slot + 1] = values[33 + 3 * i]
-            maxId = maxOf(maxId, id)
+            points[2 * i] = values[32 + 3 * i]
+            points[2 * i + 1] = values[33 + 3 * i]
         }
-        highestId = maxId
-        scan.value = Scan(width, height, rotation, aspect, points, matches)
+        val previous = if (reset) null else scan.value?.let { it.copy(previous = it.previous?.copy(previous = null)) }
+        scan.value = Scan(width, height, rotation, aspect, points, ages, time, level.intervalNs, previous)
         val key = reset || time - lastKey >= 2_000_000_000L ||
             (time - lastKey >= 350_000_000L && matches >= 12 && values[3] > 2f)
         if (key) lastKey = time
