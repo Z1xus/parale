@@ -71,15 +71,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
@@ -94,6 +98,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.coerceIn
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -465,23 +470,48 @@ private fun FocusReticle(
         }
     }
     BoxWithConstraints(Modifier.fillMaxSize()) {
+        val focusX = maxWidth * x
+        val focusY = maxHeight * y
+        val lockX = focusX.coerceIn(16.dp, maxWidth - 16.dp) - focusX
+        val lockY = if (focusY + 64.dp > maxHeight) (-53).dp else 53.dp
         Box(
             Modifier
-                .offset {
-                    IntOffset(
-                        (x * constraints.maxWidth).roundToInt() - 36.dp.roundToPx(),
-                        (y * constraints.maxHeight).roundToInt() - 36.dp.roundToPx(),
-                    )
-                }.size(72.dp)
+                .offset(focusX - 36.dp, focusY - 36.dp)
+                .size(72.dp)
                 .graphicsLayer {
                     val s = 1.4f - 0.4f * pop.value
                     alpha = fade.value
                     scaleX = s
                     scaleY = s
-                }.glass(RoundedCornerShape(20.dp), Color.Transparent),
+                }.drawWithCache {
+                    val arm = 16.dp.toPx()
+                    val radius = 8.dp.toPx()
+                    val corner =
+                        Path().apply {
+                            moveTo(0f, arm)
+                            lineTo(0f, radius)
+                            quadraticTo(0f, 0f, radius, 0f)
+                            lineTo(arm, 0f)
+                        }
+                    val halo = Stroke(4.dp.toPx(), cap = StrokeCap.Round)
+                    val line = Stroke(2.dp.toPx(), cap = StrokeCap.Round)
+                    onDrawBehind {
+                        repeat(4) { i ->
+                            rotate(i * 90f) {
+                                drawPath(corner, Color.Black.copy(alpha = 0.4f), style = halo)
+                                drawPath(corner, Color.White, style = line)
+                            }
+                        }
+                    }
+                },
         ) {
-            AnimatedVisibility(locked, Modifier.align(Alignment.BottomEnd), enter = fadeIn(), exit = fadeOut()) {
-                Icon(painterResource(R.drawable.ic_lock), null, Modifier.padding(6.dp).size(14.dp), tint = Color.White)
+            AnimatedVisibility(locked, Modifier.align(Alignment.Center).offset(lockX, lockY), enter = fadeIn(), exit = fadeOut()) {
+                Icon(
+                    painterResource(R.drawable.ic_lock),
+                    null,
+                    Modifier.background(Color.Black.copy(alpha = 0.4f), CircleShape).padding(4.dp).size(14.dp),
+                    tint = Color.White,
+                )
             }
         }
     }
