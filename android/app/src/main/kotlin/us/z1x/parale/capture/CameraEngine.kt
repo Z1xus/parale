@@ -18,18 +18,12 @@ import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.hardware.camera2.params.StreamConfigurationMap
 import android.media.ImageReader
-import android.media.MediaCodec
-import android.media.MediaCodecInfo
-import android.media.MediaCodecList
-import android.media.MediaFormat
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
-import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
-import android.util.Range
 import android.util.Size
 import android.view.Surface
 import java.io.File
@@ -49,22 +43,20 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import us.z1x.parale.bridge.NativeBridge
-import us.z1x.parale.core.LensOption
 import us.z1x.parale.core.PhotoFormat
 import us.z1x.parale.core.PreviewSize
 import us.z1x.parale.core.SessionFiles
 import us.z1x.parale.core.SettingsState
 import us.z1x.parale.core.ShotRecord
-import us.z1x.parale.core.VideoFps
 import us.z1x.parale.core.VideoRecord
-import us.z1x.parale.core.VideoResolution
 import us.z1x.parale.core.writeVideoPreview
 
 class CameraEngine(
     context: Context,
 ) {
     private data class Plan(
-        val yuv: Boolean,
+        val preview: Size,
+        val yuv: Size?,
         val raw: Int?,
         val still: Int?,
         val hdr: Boolean,
@@ -76,20 +68,15 @@ class CameraEngine(
         val framesFile: File,
         val previewFile: File,
         val encoder: VideoEncoder,
-        val width: Int,
-        val height: Int,
-        val fps: Int,
-        val bitDepth: Int,
-        val fpsRange: Range<Int>,
+        val mode: VideoMode,
         val cameraId: String,
         var physicalId: String,
         val orientation: Int,
         val previewPixels: Int,
+        var retry: (() -> Unit)?,
         val onStarted: () -> Unit,
         val onError: (String) -> Unit,
     ) {
-        var started = false
-
         fun release() {
             encoder.release()
             file.delete()
@@ -103,15 +90,12 @@ class CameraEngine(
     private val cameraExecutor = Executor { handler.post(it) }
     private val ioHandler = Handler(HandlerThread("parale-camera-io").apply { start() }.looper)
     private val analysisHandler = Handler(HandlerThread("parale-analysis").apply { start() }.looper)
-    private val power = context.getSystemService(PowerManager::class.java)
-    private var nextThermalCheck = 0L
+    internal val analysisLimit = AnalysisLimit(context)
 
     @Volatile private var tracker: FrameTracker? = null
 
     @Volatile private var firstPreview: CaptureResult? = null
 
-    @Volatile var thermal = PowerManager.THERMAL_STATUS_NONE
-        private set
     internal val guidance get() = tracker?.hint
     private val encoderHandler = Handler(HandlerThread("parale-encoder").apply { start() }.looper)
     private val workers = ThreadPoolExecutor(2, 2, 30, TimeUnit.SECONDS, LinkedBlockingQueue()).apply { allowCoreThreadTimeOut(true) }
@@ -248,8 +232,8 @@ class CameraEngine(
                     result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f,
                     result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0,
                 )
-                if (!rec.started) {
-                    rec.started = true
+                if (rec.retry != null) {
+                    rec.retry = null
                     result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)?.let { rec.physicalId = it }
                     rec.onStarted()
                 }
@@ -310,13 +294,8 @@ class CameraEngine(
                 val physical = preview.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
                 val camera = if (physical == null) index else specs.indexOfFirst { spec -> spec.physicalId == physical }
                 if (camera < 0) return@use
-                val now = SystemClock.elapsedRealtime()
-                if (now >= nextThermalCheck) {
-                    thermal = power.currentThermalStatus
-                    nextThermalCheck = now + 2000
-                }
                 try {
-                    current.accept(y.buffer, it.width, it.height, y.rowStride, it.timestamp, camera, thermal)
+                    current.accept(y.buffer, it.width, it.height, y.rowStride, it.timestamp, camera, analysisLimit.current())
                 } catch (_: java.io.IOException) {
                     tracker = null
                     runCatching { current.close() }
@@ -502,33 +481,39 @@ class CameraEngine(
             if (inflight.isNotEmpty()) return@post onError("Wait for the photo to finish")
             val c = catalog.chars(d.id) ?: return@post onError("The camera is not ready")
             val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return@post onError("The camera is not ready")
-            val info = hevcEncoder() ?: return@post onError("This phone cannot record HEVC video")
-            val caps = info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_HEVC)
-            val video = caps.videoCapabilities ?: return@post onError("This phone cannot record HEVC video")
+            val modes = runCatching { videoModes(c, map, settings) }.getOrNull()
+            if (modes.isNullOrEmpty()) return@post onError("This video mode is not supported")
             this.settings = settings
-            val uhd = Size(3840, 2160)
-            val fhd = Size(1920, 1080)
-            val wanted = if (settings.videoRes == VideoResolution.UHD_4K) uhd else fhd
-            val fps = if (settings.videoFps == VideoFps.FPS_60) 60 else 30
-            val sizes = map.getOutputSizes(MediaCodec::class.java).orEmpty().toSet()
-            val (size, rate) =
-                listOf(wanted to fps, wanted to 30, fhd to fps, fhd to 30).distinct().firstOrNull { (s, f) ->
-                    s in sizes &&
-                        map.getOutputMinFrameDuration(MediaCodec::class.java, s) <= 1_000_000_000L / f + 1000 &&
-                        video.areSizeAndRateSupported(s.width, s.height, f.toDouble())
-                } ?: return@post onError("This video mode is not supported")
-            val profiles = c.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)
-            val tenBit =
-                CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_DYNAMIC_RANGE_TEN_BIT in c.caps() &&
-                    profiles?.supportedProfiles?.contains(DynamicRangeProfiles.HLG10) == true &&
-                    caps.profileLevels.any { it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 }
-            val ranges = c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
-            val range = ranges.firstOrNull { it.lower == rate && it.upper == rate } ?: ranges.filter { rate in it }.minByOrNull { it.upper - it.lower } ?: Range(rate, rate)
-            val bitrate = video.bitrateRange.clamp(((if (size == uhd) 60_000_000 else 20_000_000) * (if (rate >= 60) 1.6 else 1.0)).toInt())
-            val attempts = if (tenBit) listOf(true, false) else listOf(false)
+            val attempts = modes.iterator()
+            val orientation = c.orientation(captureOrientationDeg)
+            val name = "v%03d".format(Locale.US, videoIndex)
+            val file = files.video(name).apply { parentFile?.mkdirs() }
+            val frames = files.frames(name)
+            val preview = files.preview(name).apply { parentFile?.mkdirs() }
+            fun next() {
+                val tex = texture
+                if (device !== d || tex == null) return onError("The camera closed")
+                while (attempts.hasNext()) {
+                    val mode = attempts.next()
+                    val encoder = try {
+                        VideoEncoder(mode.codec.name, mode.format(settings.shortGop), file, frames, orientation, encoderHandler, ::encoderFailure)
+                    } catch (_: Exception) {
+                        file.delete()
+                        frames.delete()
+                        continue
+                    }
+                    val rec = Recording(
+                        name, file, frames, preview, encoder, mode, d.id, l.physicalId, orientation,
+                        settings.previewSize.pixels, ::next, onStarted, onError,
+                    )
+                    return configureVideo(d, c, map, tex, rec)
+                }
+                onError("Could not start the video")
+                configureIfReady()
+            }
             closeSession()
             closeReaders()
-            attemptVideo(d, c, map, info.name, attempts, 0, files, c.orientation(captureOrientationDeg), videoIndex, size, rate, range, bitrate, l, onStarted, onError)
+            next()
         }
     }
 
@@ -699,7 +684,12 @@ class CameraEngine(
         val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
         val active = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
         val aspect = if (active != null && active.height() > 0) active.width().toFloat() / active.height() else 4f / 3f
-        setPreview(tex, pick(map.getOutputSizes(SurfaceTexture::class.java).orEmpty(), aspect, viewLong, 1920 * 1440))
+        val previews = map.getOutputSizes(SurfaceTexture::class.java).orEmpty()
+        val preview = pick(previews, aspect, viewLong, 1920 * 1440)
+        val compact = pick(previews, aspect, 960, 1280 * 960)
+        val sizes = map.getOutputSizes(ImageFormat.YUV_420_888).orEmpty()
+        val analysis = sizes.takeIf { it.isNotEmpty() }?.let { pick(it, aspect, 640, 960 * 720) }
+        val small = sizes.filter { it.width <= 480 }.maxByOrNull { it.width * it.height }
         val rawFmt = if (settings.photoFormat != PhotoFormat.HEIC_10) rawFormat(c) else null
         val keep = settings.photoFormat != PhotoFormat.RAW_DNG || rawFmt == null
         val stillFormats: List<Pair<Int, Boolean>?> =
@@ -710,9 +700,14 @@ class CameraEngine(
             }
         val plans =
             buildList {
-                for (still in stillFormats) for (yuv in listOf(true, false)) add(Plan(yuv, rawFmt, still?.first, still?.second == true))
-                if (rawFmt != null) add(Plan(false, null, ImageFormat.JPEG, false))
-                add(Plan(false, null, null, false))
+                for (still in stillFormats) {
+                    for (yuv in listOf(analysis, small, null)) {
+                        add(Plan(preview, yuv, rawFmt, still?.first, still?.second == true))
+                    }
+                }
+                if (rawFmt != null) add(Plan(compact, null, rawFmt, stillFormats.last()?.first, false))
+                for (yuv in listOf(analysis, small, null)) add(Plan(compact, yuv, null, ImageFormat.JPEG, false))
+                add(Plan(compact, null, null, null, false))
             }.distinct()
         closeSession()
         attemptStill(d, map, aspect, plans, 0, keep)
@@ -726,20 +721,20 @@ class CameraEngine(
         index: Int,
         keep: Boolean,
     ) {
-        if (device !== d || texture == null) return
+        val tex = texture ?: return
+        if (device !== d || tex.isReleased) return
         closeReaders()
         val plan = plans.getOrNull(index)
         if (plan == null) {
             stream = Stream.Idle
             return failInflight("The camera is not ready")
         }
-        val preview = previewSurface ?: return
         val next = { attemptStill(d, map, aspect, plans, index + 1, keep) }
         val outputs = try {
+            val preview = setPreview(tex, plan.preview)
             rawReader = plan.raw?.let { f -> reader(map.getOutputSizes(f).maxBy { it.width * it.height }, f, 3, onRaw, ioHandler) }
             stillReader = plan.still?.let { f -> reader(stillSize(map.getOutputSizes(f), aspect), f, 3, onStill, ioHandler) }
-            yuvReader =
-                if (plan.yuv) reader(pickSmall(map.getOutputSizes(ImageFormat.YUV_420_888).orEmpty(), aspect, 640), ImageFormat.YUV_420_888, 4, onYuv, analysisHandler) else null
+            yuvReader = plan.yuv?.let { reader(it, ImageFormat.YUV_420_888, 4, onYuv, analysisHandler) }
             listOfNotNull(
                 OutputConfiguration(preview),
                 yuvReader?.let { OutputConfiguration(it.surface) },
@@ -808,7 +803,7 @@ class CameraEngine(
                 addTarget(preview)
                 if (rec != null) {
                     addTarget(rec.encoder.input)
-                    set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, rec.fpsRange)
+                    set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, rec.mode.range)
                 } else {
                     yuvReader?.let { addTarget(it.surface) }
                 }
@@ -904,7 +899,7 @@ class CameraEngine(
         if (c.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_OIS_DATA_MODES)?.contains(CameraMetadata.STATISTICS_OIS_DATA_MODE_ON) == true) {
             b.set(CaptureRequest.STATISTICS_OIS_DATA_MODE, CameraMetadata.STATISTICS_OIS_DATA_MODE_ON)
         }
-        if (shot.settings.blurGate) shorten(b, c, shot.angularVel)
+        if (shot.settings.blurGate && shot.angularVel.isFinite()) shorten(b, c, shot.angularVel)
         val callback =
             object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureStarted(
@@ -1064,81 +1059,32 @@ class CameraEngine(
         (1f - sharpness[nearest] / best).coerceIn(0f, 1f)
     }
 
-    private fun attemptVideo(
+    private fun retryVideo(rec: Recording) {
+        val retry = rec.retry ?: return
+        handler.removeCallbacks(tick)
+        closeSession()
+        rec.release()
+        retry()
+    }
+
+    private fun configureVideo(
         d: CameraDevice,
         c: CameraCharacteristics,
         map: StreamConfigurationMap,
-        codecName: String,
-        attempts: List<Boolean>,
-        index: Int,
-        files: SessionFiles,
-        orientation: Int,
-        videoIndex: Int,
-        size: Size,
-        fps: Int,
-        range: Range<Int>,
-        bitrate: Int,
-        l: LensOption,
-        onStarted: () -> Unit,
-        onError: (String) -> Unit,
+        tex: SurfaceTexture,
+        rec: Recording,
     ) {
-        stream = Stream.Idle
-        if (device !== d) return onError("The camera closed")
-        val tex = texture ?: return onError("The camera closed")
-        val tenBit =
-            attempts.getOrNull(index) ?: run {
-                onError("Could not start the video")
-                configureIfReady()
-                return
-            }
-        val next = { attemptVideo(d, c, map, codecName, attempts, index + 1, files, orientation, videoIndex, size, fps, range, bitrate, l, onStarted, onError) }
-        val name = "v%03d".format(Locale.US, videoIndex)
-        val file = files.video(name).apply { parentFile?.mkdirs() }
-        val framesFile = files.frames(name)
-        val previewFile = files.preview(name).apply { parentFile?.mkdirs() }
-        var encoder: VideoEncoder? = null
-        val rec = runCatching {
-            val format =
-                MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, size.width, size.height).apply {
-                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                    setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-                    setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                    setFloat(MediaFormat.KEY_I_FRAME_INTERVAL, if (settings.shortGop) 15f / fps else 1f)
-                    setInteger(MediaFormat.KEY_PRIORITY, 0)
-                    setInteger(
-                        MediaFormat.KEY_PROFILE,
-                        if (tenBit) MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 else MediaCodecInfo.CodecProfileLevel.HEVCProfileMain,
-                    )
-                    if (tenBit) {
-                        setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
-                        setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_HLG)
-                        setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
-                    }
-                }
-            val output = VideoEncoder(codecName, format, file, framesFile, orientation, encoderHandler, ::encoderFailure)
-            encoder = output
-            Recording(
-                name, file, framesFile, previewFile, output, size.width, size.height, fps, if (tenBit) 10 else 8, range,
-                d.id, l.physicalId, orientation, settings.previewSize.pixels, onStarted, onError,
-            )
-        }.onFailure {
-            encoder?.release()
-            file.delete()
-            framesFile.delete()
-        }.getOrNull() ?: return next()
         val starting = Stream.Starting(rec)
         stream = starting
-        val retry = {
-            rec.release()
-            next()
-        }
+        val size = rec.mode.size
+        val tenBit = rec.mode.tenBit
         val outputs = try {
-            val preview = setPreview(tex, pick(map.getOutputSizes(SurfaceTexture::class.java).orEmpty(), size.width.toFloat() / size.height, viewLong, 1920 * 1080))
-            val standardOk =
-                !tenBit ||
-                    c.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)?.getProfileCaptureRequestConstraints(DynamicRangeProfiles.HLG10)?.contains(
-                        DynamicRangeProfiles.STANDARD,
-                    ) == true
+            val previewSizes = map.getOutputSizes(SurfaceTexture::class.java).orEmpty()
+            val area = min(size.width * size.height, 1920 * 1080)
+            val preview = setPreview(tex, pick(previewSizes, size.width.toFloat() / size.height, viewLong, area))
+            val profiles = c.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)
+            val constraints = if (tenBit) profiles?.getProfileCaptureRequestConstraints(DynamicRangeProfiles.HLG10) else null
+            val standardOk = constraints.isNullOrEmpty() || DynamicRangeProfiles.STANDARD in constraints
             listOf(
                 OutputConfiguration(preview).apply { if (tenBit && !standardOk) dynamicRangeProfile = DynamicRangeProfiles.HLG10 },
                 OutputConfiguration(rec.encoder.input).apply {
@@ -1147,7 +1093,7 @@ class CameraEngine(
                 },
             )
         } catch (_: Exception) {
-            return retry()
+            return retryVideo(rec)
         }
         val callback =
             object : CameraCaptureSession.StateCallback() {
@@ -1158,19 +1104,16 @@ class CameraEngine(
                     }
                     if (runCatching { rec.encoder.start() }.isFailure) {
                         s.close()
-                        return retry()
+                        return retryVideo(rec)
                     }
                     stream = Stream.Video(s, rec)
                     liveBytesFlow.value = 0L
-                    if (!setRepeating()) {
-                        beginStop(rec, true)
-                        return rec.onError("Could not start the video")
-                    }
+                    if (!setRepeating()) return retryVideo(rec)
                     handler.postDelayed(tick, 500)
                 }
 
                 override fun onConfigureFailed(s: CameraCaptureSession) {
-                    if (stream === starting) retry()
+                    if (stream === starting) retryVideo(rec)
                 }
 
                 override fun onClosed(s: CameraCaptureSession) {
@@ -1179,19 +1122,20 @@ class CameraEngine(
                 }
             }
         val config = SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outputs, cameraExecutor, callback)
-        if (!runCatching { d.isSessionConfigurationSupported(config) }.getOrDefault(true)) return retry()
+        if (!runCatching { d.isSessionConfigurationSupported(config) }.getOrDefault(true)) return retryVideo(rec)
         try {
             d.createCaptureSession(config)
         } catch (e: Exception) {
             Log.w(TAG, "video session failed", e)
-            retry()
+            retryVideo(rec)
         }
     }
 
     private fun encoderFailure(encoder: VideoEncoder, e: Exception) {
         handler.post {
             val rec = recording ?: return@post
-            if (rec.encoder !== encoder || stream !is Stream.Video) return@post
+            if (rec.encoder !== encoder || stream is Stream.Draining) return@post
+            if (rec.retry != null) return@post retryVideo(rec)
             beginStop(rec, true)
             rec.onError(e.message ?: "The video encoder failed")
         }
@@ -1237,10 +1181,11 @@ class CameraEngine(
                     videoPath = rec.file.path,
                     framesMetaPath = rec.framesFile.path,
                     previewPath = rec.previewFile.takeIf { it.isFile }?.path,
-                    width = rec.width,
-                    height = rec.height,
-                    fps = rec.fps,
-                    bitDepth = rec.bitDepth,
+                    width = rec.mode.size.width,
+                    height = rec.mode.size.height,
+                    fps = rec.mode.range.upper,
+                    bitDepth = if (rec.mode.tenBit) 10 else 8,
+                    mime = rec.mode.mime,
                     orientationDeg = rec.orientation,
                     bytes = rec.file.length() + rec.framesFile.length() + rec.previewFile.length(),
                     frameCount = frames.count,
@@ -1294,12 +1239,6 @@ class CameraEngine(
         }
     }
 
-    private fun hevcEncoder(): MediaCodecInfo? = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-        .codecInfos
-        .filter { info -> info.isEncoder && info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true) } }
-        .sortedByDescending { it.isHardwareAccelerated }
-        .firstOrNull()
-
     private fun CameraCharacteristics.orientation(captureOrientationDeg: Int) = ((get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90) + captureOrientationDeg) % 360
 
     private fun pick(
@@ -1313,16 +1252,6 @@ class CameraEngine(
         return matching.filter { max(it.width, it.height) >= minLong }.minByOrNull { it.width * it.height }
             ?: matching.maxByOrNull { it.width * it.height }
             ?: Size(1440, 1080)
-    }
-
-    private fun pickSmall(
-        sizes: Array<out Size>,
-        aspect: Float,
-        minWidth: Int,
-    ): Size {
-        val wide = sizes.filter { it.width >= minWidth }.ifEmpty { sizes.toList() }
-        val matching = wide.filter { abs(it.width.toFloat() / it.height - aspect) < 0.02f }.ifEmpty { wide }
-        return matching.minByOrNull { it.width * it.height } ?: Size(640, 480)
     }
 
     private companion object {

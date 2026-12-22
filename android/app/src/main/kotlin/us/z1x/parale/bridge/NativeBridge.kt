@@ -49,7 +49,17 @@ object NativeBridge {
 
     external fun freeTracker(handle: Long)
 
-    external fun track(handle: Long, y: ByteBuffer, width: Int, height: Int, stride: Int, reset: Boolean, out: FloatArray): Int
+    external fun track(
+        handle: Long,
+        y: ByteBuffer,
+        width: Int,
+        height: Int,
+        stride: Int,
+        reset: Boolean,
+        maxEdge: Int,
+        maxPoints: Int,
+        out: FloatArray,
+    ): Int
 
     external fun packStoreZip(entries: Array<String>, srcPaths: Array<String>, outZipPath: String, progressCallback: ZipProgressCallback?): Long
 

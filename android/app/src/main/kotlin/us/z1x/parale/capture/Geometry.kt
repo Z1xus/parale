@@ -91,7 +91,7 @@ internal class Geometry(private val markerSizeMm: Float, private val profiles: L
         detector.clear()
     }
 
-    fun add(shot: ShotRecord, camera: CameraSpec, orientation: Int): JSONObject {
+    fun add(shot: ShotRecord, camera: CameraSpec?, orientation: Int, maxEdge: Int): JSONObject {
         val result = JSONObject()
         val path = shot.previewPath ?: return result.put("status", "no_preview")
         try {
@@ -99,19 +99,45 @@ internal class Geometry(private val markerSizeMm: Float, private val profiles: L
             if (image.empty()) return result.put("status", "no_preview")
             val width = image.cols()
             val height = image.rows()
+            val resize = maxEdge.toDouble() / max(width, height)
+            if (resize < 1) Imgproc.resize(image, image, Size(), resize, resize, Imgproc.INTER_AREA)
+            result.put("preview_size_px", JSONArray(listOf(width, height)))
+                .put("analysis_size_px", JSONArray(listOf(image.cols(), image.rows())))
+                .put("preview_to_shot_estimate_2x3", JSONArray(previewToShot(shot, width, height, orientation)))
+            val sx = width.toDouble() / image.cols()
+            val sy = height.toDouble() / image.rows()
+            fun preview(x: Double, y: Double) = Point((x + 0.5) * sx - 0.5, (y + 0.5) * sy - 0.5)
+
+            val ids = Mat().temp()
+            val corners = mutableListOf<Mat>()
+            detector.detectMarkers(image, corners, ids)
+            scratch.addAll(corners)
+            val markers = JSONArray()
+            val quads = corners.mapIndexed { i, corner ->
+                val points = Array(4) { j -> corner.get(0, j).let { preview(it[0], it[1]) } }
+                val marker = JSONObject().put("id", ids.get(i, 0)[0].toInt())
+                    .put("corners_px", JSONArray(points.map { JSONArray(listOf(it.x, it.y)) }))
+                markers.put(marker)
+                points
+            }
+            result.put("markers", markers)
+            result.put("ruler", rulerCandidate(image))
+
             val profile = profiles.firstOrNull {
                 val range = it.optJSONArray("focus_diopters")
                 val focus = shot.focusDistanceDiopters.toDouble()
                 it.getString("physical_id") == shot.physicalId && it.getInt("width") == shot.width && it.getInt("height") == shot.height &&
                     (range == null || focus in (range.optDouble(0) - 0.1)..(range.optDouble(1) + 0.1))
             }
-            val w = profile?.getInt("width") ?: camera.activeWidth
-            val h = profile?.getInt("height") ?: camera.activeHeight
+            val w = profile?.getInt("width") ?: camera?.activeWidth ?: 0
+            val h = profile?.getInt("height") ?: camera?.activeHeight ?: 0
             val intrinsics = profile?.getJSONArray("intrinsics_px")
             val distortion = profile?.getJSONArray("distortion_5")
-            fun k(i: Int) = intrinsics?.getDouble(i) ?: camera.intrinsics5[i].toDouble()
-            fun d(i: Int) = distortion?.getDouble(i) ?: camera.distortion5[i].toDouble()
-            if (minOf(w, h) <= 0 || minOf(k(0), k(1)) <= 0) return result.put("status", "no_intrinsics")
+            fun k(i: Int) = intrinsics?.getDouble(i) ?: camera?.intrinsics5?.getOrNull(i)?.toDouble() ?: Double.NaN
+            fun d(i: Int) = distortion?.getDouble(i) ?: camera?.distortion5?.getOrNull(i)?.toDouble() ?: 0.0
+            if (minOf(w, h) <= 0 || minOf(k(0), k(1)) <= 0 || (0..3).any { !k(it).isFinite() } || (0..4).any { !d(it).isFinite() }) {
+                return result.put("status", "no_intrinsics")
+            }
 
             fun rotate(x: Double, y: Double) = when (orientation) {
                 90 -> Point(-y, x)
@@ -130,34 +156,17 @@ internal class Geometry(private val markerSizeMm: Float, private val profiles: L
             val coefficients = MatOfDouble(d(0), d(1), tangential.y, tangential.x, d(2)).temp()
             val matrix = Mat(3, 3, CvType.CV_64F).temp()
             matrix.put(0, 0, fx, 0.0, cx, 0.0, fy, cy, 0.0, 0.0, 1.0)
-            result.put("preview_size_px", JSONArray(listOf(width, height)))
-                .put("intrinsics_px", JSONArray(listOf(fx, fy, cx, cy)))
+            result.put("intrinsics_px", JSONArray(listOf(fx, fy, cx, cy)))
                 .put("distortion_opencv", JSONArray(coefficients.toArray()))
-                .put("preview_to_shot_estimate_2x3", JSONArray(previewToShot(shot, width, height, orientation)))
                 .put("profile_index", profile?.let { profiles.indexOf(it) })
                 .put("intrinsics_source", if (profile == null) "camera_center_crop_estimate" else "profile_center_crop_estimate")
-                .put("distortion_calibrated", profile != null || camera.distortionCalibrated)
+                .put("distortion_calibrated", profile != null || camera?.distortionCalibrated == true)
 
-            val resize = 1024.0 / max(width, height)
-            if (resize < 1) Imgproc.resize(image, image, Size(), resize, resize, Imgproc.INTER_AREA)
-            val sx = width.toDouble() / image.cols()
-            val sy = height.toDouble() / image.rows()
-            fun preview(x: Double, y: Double) = Point((x + 0.5) * sx - 0.5, (y + 0.5) * sy - 0.5)
-
-            val ids = Mat().temp()
-            val corners = mutableListOf<Mat>()
-            detector.detectMarkers(image, corners, ids)
-            scratch.addAll(corners)
-            val markers = JSONArray()
-            for ((i, corner) in corners.withIndex()) {
-                val points = Array(4) { j -> corner.get(0, j).let { preview(it[0], it[1]) } }
-                val marker = JSONObject().put("id", ids.get(i, 0)[0].toInt())
-                    .put("corners_px", JSONArray(points.map { JSONArray(listOf(it.x, it.y)) }))
-                if (markerSizeMm > 0) marker.put("marker_to_camera", markerPose(points, matrix, coefficients))
-                markers.put(marker)
+            if (markerSizeMm > 0) {
+                for ((i, points) in quads.withIndex()) {
+                    markers.getJSONObject(i).put("marker_to_camera", markerPose(points, matrix, coefficients))
+                }
             }
-            result.put("markers", markers)
-            result.put("ruler", rulerCandidate(image))
 
             val keys = MatOfKeyPoint().temp()
             val descriptors = Mat().temp()

@@ -1,15 +1,104 @@
 package us.z1x.parale.capture
 
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.params.DynamicRangeProfiles
+import android.hardware.camera2.params.StreamConfigurationMap
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.os.Handler
+import android.util.Range
+import android.util.Size
 import android.view.Surface
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicLong
 import us.z1x.parale.core.FRAME_BYTES
+import us.z1x.parale.core.SettingsState
+import us.z1x.parale.core.VideoFps
+import us.z1x.parale.core.VideoResolution
+
+internal data class VideoMode(
+    val codec: MediaCodecInfo,
+    val mime: String,
+    val size: Size,
+    val range: Range<Int>,
+    val bitrate: Int,
+    val tenBit: Boolean = false,
+) {
+    fun format(shortGop: Boolean): MediaFormat = MediaFormat.createVideoFormat(mime, size.width, size.height).apply {
+        setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+        setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+        setInteger(MediaFormat.KEY_FRAME_RATE, range.upper)
+        setFloat(MediaFormat.KEY_I_FRAME_INTERVAL, if (shortGop) 15f / range.upper else 1f)
+        setInteger(MediaFormat.KEY_PRIORITY, 0)
+        if (tenBit) {
+            setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
+            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+            setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_HLG)
+            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+        }
+    }
+}
+
+internal fun videoModes(c: CameraCharacteristics, map: StreamConfigurationMap, settings: SettingsState): List<VideoMode> {
+    val width = if (settings.videoRes == VideoResolution.UHD_4K) 3840 else 1920
+    val fps = if (settings.videoFps == VideoFps.FPS_60) 60 else 30
+    val sizes = map.getOutputSizes(MediaCodec::class.java).orEmpty()
+        .filter { it.width <= width }
+        .sortedByDescending { it.width * it.height }
+    val standard = listOf(Size(3840, 2160), Size(1920, 1080), Size(1280, 720), Size(640, 480))
+    val ranges = c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
+        .filter { it.upper in 1..fps }
+        .sortedByDescending { it.lower }
+        .distinctBy { it.upper }
+        .sortedByDescending { it.upper }
+    val targets = sizes.flatMap { size ->
+        val duration = runCatching { map.getOutputMinFrameDuration(MediaCodec::class.java, size) }.getOrNull() ?: return@flatMap emptyList()
+        ranges.filter { duration <= 1_000_000_000L / it.upper + 1000 }.map { size to it }
+    }
+    val profiles = c.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)
+    val hlg = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_DYNAMIC_RANGE_TEN_BIT in c.caps() &&
+        profiles?.supportedProfiles?.contains(DynamicRangeProfiles.HLG10) == true
+    val encoders = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { it.isEncoder && !it.isAlias }
+    val modes = mutableListOf<VideoMode>()
+    for (mime in listOf(MediaFormat.MIMETYPE_VIDEO_HEVC, MediaFormat.MIMETYPE_VIDEO_AVC)) {
+        for (codec in encoders) {
+            if (codec.supportedTypes.none { it.equals(mime, ignoreCase = true) }) continue
+            val caps = runCatching { codec.getCapabilitiesForType(mime) }.getOrNull() ?: continue
+            if (MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface !in caps.colorFormats) continue
+            val video = caps.videoCapabilities ?: continue
+            val tenBit = hlg && mime == MediaFormat.MIMETYPE_VIDEO_HEVC &&
+                caps.profileLevels.any { it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 }
+            val supported = targets.filter { (size, range) ->
+                video.areSizeAndRateSupported(size.width, size.height, range.upper.toDouble())
+            }
+            val preferred = supported.filter { it.first in standard }.ifEmpty { supported.distinctBy { it.first }.take(3) }
+            for ((size, range) in preferred) {
+                val base = when {
+                    size.width >= 3840 -> 60_000_000
+                    size.width >= 1920 -> 20_000_000
+                    size.width >= 1280 -> 10_000_000
+                    else -> 4_000_000
+                }
+                val bitrate = video.bitrateRange.clamp(if (range.upper >= 60) base * 8 / 5 else base)
+                val mode = VideoMode(codec, mime, size, range, bitrate)
+                if (tenBit) modes += mode.copy(tenBit = true)
+                modes += mode
+            }
+        }
+    }
+    return modes.sortedWith(
+        compareByDescending<VideoMode> { it.codec.isHardwareAccelerated }
+            .thenByDescending { it.size in standard }
+            .thenByDescending { it.size.width * it.size.height }
+            .thenByDescending { it.range.upper },
+    )
+}
 
 internal class VideoEncoder(
     name: String,

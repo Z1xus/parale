@@ -29,7 +29,7 @@ internal class CameraCatalog(private val manager: CameraManager) {
         val primary = primaryId?.let(::chars)
         if (primaryId == null || primary == null) return 0
         val logical = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA in primary.caps()
-        val physical = if (logical) primary.physicalCameraIds.toList() else emptyList()
+        val physical = if (logical) primary.physicalCameraIds.filter { chars(it) != null } else emptyList()
         val members =
             (physical.ifEmpty { listOf(primaryId) } + back.drop(1).filter { it !in physical && CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA !in (chars(it)?.caps() ?: IntArray(0)) })
                 .filter { chars(it) != null }
@@ -71,6 +71,7 @@ internal class CameraCatalog(private val manager: CameraManager) {
         c: CameraCharacteristics,
     ): CameraSpec {
         val open = chars(openId) ?: c
+        val formats = open.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.outputFormats
         val focal = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 0f
         val sensor = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
         val active = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
@@ -107,6 +108,8 @@ internal class CameraCatalog(private val manager: CameraManager) {
             minFocusDiopters = c.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f,
             supportsRaw = rawFormat(open) != null,
             supports10Bit = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_DYNAMIC_RANGE_TEN_BIT in open.caps(),
+            supportsHeic = formats?.contains(ImageFormat.HEIC),
+            supportsYuv = formats?.contains(ImageFormat.YUV_420_888),
             timestampSource =
                 if (c.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) == CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME) "REALTIME" else "UNKNOWN",
         )
@@ -115,7 +118,7 @@ internal class CameraCatalog(private val manager: CameraManager) {
     fun chars(id: String): CameraCharacteristics? = charsCache[id] ?: runCatching { manager.getCameraCharacteristics(id) }.getOrNull()?.also { charsCache[id] = it }
 
     private fun equivalent(c: CameraCharacteristics): Float {
-        val focal = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: return 1f
+        val focal = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()?.takeIf { it.isFinite() && it > 0f } ?: return 1f
         val sensor = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return focal
         val diagonal = hypot(sensor.width, sensor.height)
         return if (diagonal > 0f) focal * 43.27f / diagonal else focal

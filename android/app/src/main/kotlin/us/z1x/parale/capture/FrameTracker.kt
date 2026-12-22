@@ -1,6 +1,5 @@
 package us.z1x.parale.capture
 
-import android.os.PowerManager
 import java.io.BufferedOutputStream
 import java.io.File
 import java.nio.ByteBuffer
@@ -12,19 +11,21 @@ import us.z1x.parale.bridge.NativeBridge
 
 internal class FrameTracker(private val file: File) : AutoCloseable {
     private val handle = NativeBridge.createTracker()
-    private val values = FloatArray(31 + 3 * 192)
+    private val cost = AnalysisCost(5_000_000L)
+    private val values = FloatArray(31 + 3 * AnalysisLevel.HIGH.points)
     private val buffer = ByteBuffer.allocate(32 + values.size * 4).order(ByteOrder.LITTLE_ENDIAN)
     private var stream: BufferedOutputStream? = null
     private var lastTime = 0L
     private var lastKey = 0L
     private var lastLens = -1
+    private var lastLevel: AnalysisLevel? = null
     private var group = 0
     private var highestId = 0
     private var previousHint: String? = null
     private var hintSince = 0L
     private val recent = ArrayDeque<Frame>()
 
-    private class Frame(val time: Long, val lens: Int, val group: Int, val count: Int, val matches: Int, val quality: FloatArray)
+    private class Frame(val time: Long, val lens: Int, val group: Int, val count: Int, val matches: Int, val level: AnalysisLevel, val quality: FloatArray)
 
     @Volatile
     var hint: String? = null
@@ -37,23 +38,22 @@ internal class FrameTracker(private val file: File) : AutoCloseable {
         previousHint = null
     }
 
-    fun accept(y: ByteBuffer, width: Int, height: Int, stride: Int, time: Long, lens: Int, thermal: Int) {
-        if (handle == 0L || thermal >= PowerManager.THERMAL_STATUS_SEVERE) {
-            reset()
+    fun accept(y: ByteBuffer, width: Int, height: Int, stride: Int, time: Long, lens: Int, limit: AnalysisLevel?) {
+        if (handle == 0L || limit == null) {
+            if (lastTime != 0L) reset()
             return
         }
-        val interval = when {
-            thermal >= PowerManager.THERMAL_STATUS_MODERATE -> 190_000_000L
-            values[3] > 10f -> 60_000_000L
-            else -> 90_000_000L
-        }
+        val level = minOf(limit, cost.level)
         val delta = time - lastTime
         if (delta == 0L) return
-        val reset = lastTime == 0L || delta !in 1..400_000_000L || lens != lastLens
-        if (!reset && delta < interval) return
-        val count = NativeBridge.track(handle, y, width, height, stride, reset, values)
+        val reset = lastTime == 0L || delta !in 1..400_000_000L || lens != lastLens || level != lastLevel
+        if (!reset && delta < level.intervalNs) return
+        val start = System.nanoTime()
+        val count = NativeBridge.track(handle, y, width, height, stride, reset, level.trackingEdge, level.points, values)
         if (count < 0) return
+        cost.record(System.nanoTime() - start, level)
         if (reset) group++
+        lastLevel = level
         lastTime = time
         lastLens = lens
         var matches = 0
@@ -84,7 +84,7 @@ internal class FrameTracker(private val file: File) : AutoCloseable {
         synchronized(recent) {
             if (reset) recent.clear()
             if (recent.size == 12) recent.removeFirst()
-            recent.addLast(Frame(time, lens, group, count, matches, values.copyOf(31)))
+            recent.addLast(Frame(time, lens, group, count, matches, level, values.copyOf(31)))
         }
         buffer.clear()
         buffer.putLong(time).putInt(group).putInt(lens).putInt(width).putInt(height).putInt(count).putInt(if (key) 1 else 0)
@@ -101,6 +101,8 @@ internal class FrameTracker(private val file: File) : AutoCloseable {
             .put("camera_index", f.lens)
             .put("group", f.group)
             .put("features", f.count)
+            .put("max_features", f.level.points)
+            .put("max_edge_px", f.level.trackingEdge)
             .put("matches", f.matches)
             .put("sharpness", f.quality[0].toDouble())
             .put("dark", f.quality[1].toDouble())

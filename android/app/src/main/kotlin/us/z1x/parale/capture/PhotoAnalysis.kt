@@ -1,6 +1,5 @@
 package us.z1x.parale.capture
 
-import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
@@ -26,29 +25,33 @@ internal class PhotoAnalysis(
     val hint get() = suggestion?.takeIf { SystemClock.elapsedRealtime() < it.first }?.second
 
     private val worker = scope.launch(Dispatchers.IO) {
+        val cost = AnalysisCost(180_000_000L)
         var geometry: Geometry? = null
         var previousLens: String? = null
         var noScale = 0
         try {
             for (shot in queue) {
-                if (camera.thermal >= PowerManager.THERMAL_STATUS_SEVERE) continue
-                val spec = camera.specs.firstOrNull { it.physicalId == shot.physicalId } ?: continue
+                val level = minOf(camera.analysisLimit.current() ?: continue, cost.level)
+                val spec = camera.specs.firstOrNull { it.physicalId == shot.physicalId }
                 try {
                     val file = files.metadata(shot.id)
                     val meta = JSONObject(file.readText())
                     val solver = geometry ?: Geometry(markerSizeMm, profiles).also { geometry = it }
-                    val result = solver.add(shot, spec, meta.getInt("orientation_deg"))
+                    val start = System.nanoTime()
+                    val result = solver.add(shot, spec, meta.getInt("orientation_deg"), level.photoEdge)
+                    cost.record(System.nanoTime() - start, level)
                     writeAtomic(file, meta.put("geometry", result).toString())
                     val marker = result.optJSONArray("markers")?.optJSONObject(0)
                     noScale = if (marker != null || result.has("ruler")) 0 else noScale + 1
-                    val insufficient = result.optString("status") == "insufficient_geometry"
+                    val status = result.optString("status")
                     val message = when {
+                        status == "no_intrinsics" -> null
                         marker != null && markerSizeMm > 0f && !marker.has("marker_to_camera") -> "Move closer to the reference"
                         marker != null -> null
                         noScale == 3 -> "Add a scale reference"
-                        insufficient && previousLens != shot.physicalId -> "Overlap with earlier photos"
-                        insufficient -> "Step sideways and keep overlap"
-                        result.optString("status") == "few_features" -> "Include more detail"
+                        status == "insufficient_geometry" && previousLens != shot.physicalId -> "Overlap with earlier photos"
+                        status == "insufficient_geometry" -> "Step sideways and keep overlap"
+                        status == "few_features" -> "Include more detail"
                         else -> null
                     }
                     previousLens = shot.physicalId

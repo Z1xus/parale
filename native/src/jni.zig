@@ -192,6 +192,8 @@ export fn Java_us_z1x_parale_bridge_NativeBridge_track(
     height: c.jint,
     stride: c.jint,
     reset: c.jboolean,
+    max_edge: c.jint,
+    max_points: c.jint,
     out: c.jfloatArray,
 ) c.jint {
     var data: tracking.Output = undefined;
@@ -204,6 +206,8 @@ export fn Java_us_z1x_parale_bridge_NativeBridge_track(
         positive(height) orelse return -1,
         positive(stride) orelse return -1,
         reset != 0,
+        positive(max_edge) orelse return -1,
+        positive(max_points) orelse return -1,
         &data,
     ) orelse return -1;
     env.*.*.SetFloatArrayRegion.?(env, out, 0, @intCast(tracking.header + 3 * n), &data);

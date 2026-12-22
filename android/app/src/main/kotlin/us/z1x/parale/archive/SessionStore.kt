@@ -67,6 +67,7 @@ class Snapshot(
     val segments: List<SegmentRecord>,
     val arCoreUsed: Boolean,
     val captureSettings: JSONObject,
+    val capabilities: JSONObject?,
 )
 
 class SessionStore(context: Context, private val scope: CoroutineScope) {
@@ -180,7 +181,7 @@ class SessionStore(context: Context, private val scope: CoroutineScope) {
             val manifest = File(workDir, "manifest.json")
             val manifestJson =
                 JSONObject()
-                    .put("schema_version", "1.1")
+                    .put("schema_version", "1.2")
                     .put("app", "parale")
                     .put("app_version", BuildConfig.VERSION_NAME)
                     .put("session_id", sessionId)
@@ -191,6 +192,7 @@ class SessionStore(context: Context, private val scope: CoroutineScope) {
                     .put("clock_domain", if (specs.all { it.timestampSource == "REALTIME" }) "CLOCK_BOOTTIME_NS" else "MIXED")
                     .put("device", deviceJson())
                     .put("capture_settings", captureSettings)
+                    .put("capabilities", capabilities)
                     .put("analysis", analysis)
                     .put(
                         "telemetry",
@@ -463,6 +465,7 @@ class SessionStore(context: Context, private val scope: CoroutineScope) {
         .put("start_ns", s.startNs)
         .put("ar_core_used", s.arCoreUsed)
         .put("capture_settings", s.captureSettings)
+        .put("capabilities", s.capabilities)
         .put("cameras", s.specs.json(::cameraJson))
         .put("shots", s.shots.json { shotJson(it, s.files.dir) })
         .put("videos", s.videos.json { videoJson(it, s.files.dir) })
@@ -483,6 +486,7 @@ class SessionStore(context: Context, private val scope: CoroutineScope) {
             segments = o.getJSONArray("segments").objects(::parseSegment),
             arCoreUsed = o.optBoolean("ar_core_used"),
             captureSettings = o.optJSONObject("capture_settings") ?: settingsJson(fallback),
+            capabilities = o.optJSONObject("capabilities"),
         )
     }
 
@@ -668,6 +672,8 @@ private fun cameraJson(c: CameraSpec) = JSONObject()
     .put("min_focus_diopters", num(c.minFocusDiopters))
     .put("supports_raw", c.supportsRaw)
     .put("supports_10bit", c.supports10Bit)
+    .put("supports_heic", c.supportsHeic)
+    .put("supports_yuv", c.supportsYuv)
     .put("timestamp_source", c.timestampSource)
 
 private fun parseCamera(o: JSONObject): CameraSpec {
@@ -693,6 +699,8 @@ private fun parseCamera(o: JSONObject): CameraSpec {
         minFocusDiopters = o.float("min_focus_diopters"),
         supportsRaw = o.getBoolean("supports_raw"),
         supports10Bit = o.getBoolean("supports_10bit"),
+        supportsHeic = if (o.isNull("supports_heic")) null else o.getBoolean("supports_heic"),
+        supportsYuv = if (o.isNull("supports_yuv")) null else o.getBoolean("supports_yuv"),
         timestampSource = o.getString("timestamp_source"),
     )
 }
@@ -762,6 +770,7 @@ private fun videoJson(
     .put("height", v.height)
     .put("fps", v.fps)
     .put("bit_depth", v.bitDepth)
+    .put("mime", v.mime)
     .put("orientation_deg", v.orientationDeg ?: JSONObject.NULL)
     .put("frame_count", v.frameCount)
     .put("unmatched_frames", v.unmatchedFrames ?: JSONObject.NULL)
@@ -780,6 +789,7 @@ private fun parseVideo(o: JSONObject) = VideoRecord(
     height = o.getInt("height"),
     fps = o.getInt("fps"),
     bitDepth = o.getInt("bit_depth"),
+    mime = o.str("mime"),
     orientationDeg = if (o.isNull("orientation_deg")) null else o.getInt("orientation_deg"),
     bytes = o.getLong("bytes"),
     frameCount = o.getInt("frame_count"),

@@ -64,6 +64,8 @@ data class CameraSpec(
     val minFocusDiopters: Float,
     val supportsRaw: Boolean,
     val supports10Bit: Boolean,
+    val supportsHeic: Boolean?,
+    val supportsYuv: Boolean?,
     val timestampSource: String,
     val intrinsicsSource: String,
     val poseReference: Int?,
@@ -109,6 +111,7 @@ data class VideoRecord(
     val bytes: Long,
     val frameCount: Int,
     val unmatchedFrames: Int?,
+    val mime: String?,
 )
 
 data class DepthRecord(

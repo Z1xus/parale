@@ -32,6 +32,14 @@ class SensorHub(
     private var spectralThread: HandlerThread? = null
 
     val hasRearSpectral: Boolean = rearLight != null
+    internal val availableSensors = buildList {
+        val types = manager.getSensorList(Sensor.TYPE_ALL).map { it.type }
+        if (Sensor.TYPE_ACCELEROMETER in types || Sensor.TYPE_ACCELEROMETER_UNCALIBRATED in types) add("accelerometer")
+        if (Sensor.TYPE_GYROSCOPE in types || Sensor.TYPE_GYROSCOPE_UNCALIBRATED in types) add("gyroscope")
+        if (Sensor.TYPE_MAGNETIC_FIELD in types || Sensor.TYPE_MAGNETIC_FIELD_UNCALIBRATED in types) add("magnetometer")
+        if (Sensor.TYPE_PRESSURE in types) add("barometer")
+        if (hasRearSpectral) add("rear_light")
+    }
     val latestAmbientCct: StateFlow<Float> = ambient.asStateFlow()
 
     private val spectralListener =

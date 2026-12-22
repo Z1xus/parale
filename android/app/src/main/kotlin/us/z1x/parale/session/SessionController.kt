@@ -25,6 +25,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
+import org.json.JSONObject
 import us.z1x.parale.archive.Exporter
 import us.z1x.parale.archive.SessionStore
 import us.z1x.parale.archive.Snapshot
@@ -61,6 +62,7 @@ private sealed interface SessionState {
 
 private class Capture(val files: SessionFiles, val settings: SettingsState, var cameraId: String, val analysis: PhotoAnalysis) {
     val captureSettings = settingsJson(settings)
+    var imuStarted = false
     val createdMs = System.currentTimeMillis()
     val startNs = SystemClock.elapsedRealtimeNanos()
     val shots = mutableListOf<ShotRecord>()
@@ -124,8 +126,8 @@ class SessionController(app: Application) : AndroidViewModel(app) {
     private var surface: SurfaceTexture? = null
     private var viewLong = 0
     private var visible = false
-    var arCoreAvailable by mutableStateOf(false)
-        private set
+    private var arCoreInstalled by mutableStateOf<Boolean?>(null)
+    val arCoreAvailable get() = arCoreInstalled == true
     var message by mutableStateOf<String?>(null)
     val capturing get() = state != SessionState.Inactive && state != SessionState.Discarding
     val volumeShutter get() = active?.settings?.volumeShutter == true
@@ -139,7 +141,7 @@ class SessionController(app: Application) : AndroidViewModel(app) {
 
     init {
         camera.probeCamerasAsync()
-        depth.checkAvailability { arCoreAvailable = it }
+        depth.checkAvailability { arCoreInstalled = it }
     }
 
     private fun serial(block: suspend () -> Unit) {
@@ -202,8 +204,8 @@ class SessionController(app: Application) : AndroidViewModel(app) {
             val analysis = PhotoAnalysis(scope, camera, files, settings.markerSizeMm, selected)
             val run = Capture(files, settings, cameraId, analysis)
             camera.startTracking(files)
-            val started = withContext(Dispatchers.IO) { sensors.startSession(files.imu.path, files.env.path, run.settings) }
-            if (!started) message = "Motion sensors are off"
+            run.imuStarted = withContext(Dispatchers.IO) { sensors.startSession(files.imu.path, files.env.path, run.settings) }
+            if (!run.imuStarted) message = "Motion sensors are off"
             state = SessionState.Active(run)
             attach()
             store.persist(snapshot(run))
@@ -290,13 +292,22 @@ class SessionController(app: Application) : AndroidViewModel(app) {
     }
 
     private fun snapshot(run: Capture) = with(run) {
-        Snapshot(files, createdMs, startNs, camera.specs, shots.toList(), videos.toList(), depths.toList(), segments.toList(), depths.isNotEmpty() || segments.any { it.mode == "arcore" }, captureSettings)
+        Snapshot(
+            files, createdMs, startNs, camera.specs, shots.toList(), videos.toList(), depths.toList(), segments.toList(),
+            arCoreUsed = depths.isNotEmpty() || segments.any { it.mode == "arcore" },
+            captureSettings = captureSettings,
+            capabilities = JSONObject()
+                .put("sensors", JSONArray(sensors.availableSensors))
+                .put("imu_started", imuStarted)
+                .put("arcore_installed", arCoreInstalled),
+        )
     }
 
     fun shoot() {
         val run = active ?: return
         if (!visible || run.hud.mode != ActiveMode.Camera) return
-        val motion = FloatArray(8).also { sensors.pollMotion(it) }
+        val motion = FloatArray(8)
+        if (!sensors.pollMotion(motion)) motion.fill(Float.NaN)
         camera.captureStill(
             run.files, { run.shotIndex++ }, run.settings, run.hud.deviceOrientationDeg, motion.copyOf(3), motion[6], sensors.latestAmbientCct.value,
             onQueued = { scope.launch { run.hud = run.hud.copy(flashTick = run.hud.flashTick + 1) } },

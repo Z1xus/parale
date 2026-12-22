@@ -24,6 +24,10 @@ pub fn build(b: *std.Build) void {
         module.linkSystemLibrary("log", .{});
         module.linkSystemLibrary("z", .{});
         const lib = b.addLibrary(.{ .linkage = .dynamic, .name = "parale", .root_module = module });
+        if (query.cpu_arch == .x86_64) {
+            lib.link_z_common_page_size = 16384;
+            lib.link_z_max_page_size = 16384;
+        }
         lib.setLibCFile(b.addWriteFiles().add("libc.txt", b.fmt(
             "include_dir={0s}/include\nsys_include_dir={0s}/include/{1s}\ncrt_dir={0s}/lib/{1s}/33\nmsvc_lib_dir=\nkernel32_lib_dir=\ngcc_dir=\n",
             .{ sysroot, pair[0] },

@@ -14,6 +14,7 @@ internal fun Snapshot.indexShots(entries: JSONArray): JSONObject {
     val pairs = JSONArray()
     for (i in 0 until entries.length()) {
         val entry = entries.getJSONObject(i)
+        entry.put("geometry_status", if (entry.isNull("preview_path")) "no_preview" else "not_analyzed")
         val spec = specs.firstOrNull { it.physicalId == entry.getString("physical_id") }
         entry.put("clock_realtime", spec?.timestampSource == "REALTIME")
         val id = entry.getString("id")
@@ -106,6 +107,11 @@ internal fun archiveGuide(manifest: JSONObject): String {
         appendLine()
         appendLine("Captured ${counts.getInt("photos")} photos, ${counts.getInt("videos")} videos and ${counts.optInt("depth_frames")} depth frames.")
         if (share != null) appendLine("Compact copy. See share.omitted in manifest.json. Request missing originals by session and shot ID.")
+        if (manifest.has("capabilities")) {
+            appendLine("Check capabilities and cameras for available hardware. Use shots[].format and videos[].mime for the formats captured. Capture settings describe requests.")
+            if (!manifest.has("tracking")) appendLine("No live feature tracks were saved.")
+            if (manifest.getJSONObject("telemetry").optLong("imu_samples") == 0L) appendLine("No IMU samples were recorded. Use image geometry only for camera motion.")
+        }
         if (first != null && first.length() > 0) appendLine("Inspect $first first. Ranking favours markers, low motion and lens diversity.")
         if (analysis != null) {
             appendLine("Scale status is ${analysis.getString("scale")}. Marker views are ${analysis.getJSONArray("marker_views")}.")
