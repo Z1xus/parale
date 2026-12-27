@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+
+- Capture depth with photos on supported phones
+- Depth capture restarts after tracking loss
+- See tracked points in the viewfinder
+- Print 12 scale markers on one A4 sheet
+- Save calibration profiles for each lens
+
 ## 0.2.1
 
 - The focus indicator no longer blurs the area you tap
