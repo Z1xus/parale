@@ -227,8 +227,14 @@ class CameraEngine(
         }
 
     private fun updateDepth(result: CaptureResult) {
-        val depth = shared?.takeIf { it.running } ?: return
-        if (inflight.isEmpty() && (analysisLimit.current() ?: AnalysisLevel.LOW) == AnalysisLevel.LOW) return fallback()
+        val depth = shared
+        val idle = inflight.isEmpty() && recording == null
+        if (depth == null) {
+            if (idle && !lockedFlow.value && wantsDepth) closeDevice(Next.Reopen)
+            return
+        }
+        if (!depth.running) return
+        if (idle && (depth.lost || (analysisLimit.current() ?: AnalysisLevel.LOW) == AnalysisLevel.LOW)) return closeDevice(Next.Reopen)
         try {
             val image = depth.update(yuvReader == null) ?: return
             val time = depth.cameraTime
@@ -623,8 +629,8 @@ class CameraEngine(
                 if (wantsDepth) {
                     shared = runCatching { openDepth?.invoke(target) }.onFailure {
                         Log.w(TAG, "Depth unavailable", it)
-                        openDepth = null
                     }.getOrNull()
+                    if (shared == null) openDepth = null
                 }
                 try {
                     val wrapped = shared?.camera?.createARDeviceStateCallback(callback, handler) ?: callback

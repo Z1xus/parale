@@ -126,6 +126,7 @@ class DepthEngine(
             private set
         var running = false
             private set
+        val lost get() = renderer.lost
 
         fun resume() {
             if (running) return
@@ -343,6 +344,10 @@ class DepthEngine(
         private var bound = false
         private var lastDepthNs = 0L
         private var lastImageNs = 0L
+        private var frameNs = 0L
+        private var trackedNs = 0L
+        var lost = false
+            private set
         private var width = 0
         private var height = 0
 
@@ -418,6 +423,10 @@ class DepthEngine(
             val camera = frame.camera
             val ok = camera.trackingState == TrackingState.TRACKING && (origin == null || origin?.trackingState == TrackingState.TRACKING)
             tracking.value = ok
+            // a pause must not count as lost tracking
+            if (ok || trackedNs != 0L && frame.timestamp - frameNs > 1_000_000_000L) trackedNs = frame.timestamp
+            frameNs = frame.timestamp
+            lost = trackedNs != 0L && frame.timestamp - trackedNs > 5_000_000_000L
             if (!ok || saving || !atShutter && frame.timestamp - lastDepthNs < 333_000_000L) return
             val depthImage = runCatching { frame.acquireRawDepthImage16Bits() }.getOrNull() ?: return
             try {
