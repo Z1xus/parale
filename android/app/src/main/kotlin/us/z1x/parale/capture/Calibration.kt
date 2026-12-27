@@ -53,8 +53,8 @@ internal fun lensProfile(source: JSONObject): JSONObject {
 private fun markerCorners(shot: ShotRecord, meta: JSONObject): List<Point>? {
     val geometry = meta.optJSONObject("geometry") ?: return null
     val markers = geometry.optJSONArray("markers") ?: return null
-    val index = (0 until markers.length()).singleOrNull { markers.getJSONObject(it).getInt("id") == 0 } ?: return null
-    val corners = markers.getJSONObject(index).getJSONArray("corners_px")
+    if (markers.length() != 1) return null
+    val corners = markers.getJSONObject(0).getJSONArray("corners_px")
     val size = geometry.getJSONArray("preview_size_px")
     val rotation = meta.getInt("orientation_deg")
     val width = shot.width.toDouble()

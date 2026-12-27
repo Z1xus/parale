@@ -200,8 +200,8 @@ fun SettingsScreen(
             }
 
             SectionHeading("Scale")
-            GroupedItem(0, 3, onClick = { marker.launch("Parale marker.pdf") }) {
-                ItemLabel("Printable marker", "A4 PDF")
+            GroupedItem(0, 3, onClick = { marker.launch("Parale markers.pdf") }) {
+                ItemLabel("Printable markers", "12 markers on one A4 sheet")
                 Icon(painterResource(R.drawable.ic_download), null, Modifier.size(20.dp), tint = colors.dim)
             }
             GroupedItem(1, 3) {
@@ -212,14 +212,14 @@ fun SettingsScreen(
                 2,
                 3,
                 "How to use",
-                "Print, measure and place",
+                "Print, cut and place",
                 "The square gives Parale a known length for true scale.",
                 listOf(
-                    "Tap Printable marker and save the PDF.",
-                    "Print at 100% scale. Keep the white border.",
-                    "Measure one side of the black square. It should be 40 mm.",
+                    "Print the PDF on A4 at 100% scale.",
+                    "Measure one side of a black square. It should be 40 mm.",
                     "Enter your measurement in Marker size.",
-                    "Lay the marker flat on the surface. Keep it in your photos.",
+                    "Cut across the three horizontal lines. Stack the strips and cut along the two vertical lines.",
+                    "Lay the markers flat. Use each number once. Keep them in place during the scan.",
                 ),
             )
 
@@ -246,7 +246,7 @@ fun SettingsScreen(
                 "Calibrate with the marker",
                 "A profile describes how your lens bends straight lines. It improves measurements and does not edit photos.",
                 listOf(
-                    "Set up the marker under Scale.",
+                    "Set the marker size under Scale. Use any one marker.",
                     "Set Preview to 1600 or 2048. Use one lens and photo size for the whole scan.",
                     "Take 10 or more photos of the whole square. Place it at the center and near each corner.",
                     "Move close so the square looks large. Tilt the phone in at least 3 photos.",
